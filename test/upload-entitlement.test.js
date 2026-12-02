@@ -15,6 +15,7 @@ process.env.HAPPYNOTES_API_BASE_URL = process.env.HAPPYNOTES_API_BASE_URL || 'ht
 const { createJwtMiddleware } = require('../src/middlewares/jwtMiddleware');
 const createUploadEntitlementMiddleware = require('../src/middlewares/uploadEntitlement');
 const createUploadMiddleware = require('../src/upload/progressAwareUploader');
+const { createApp } = require('../src/app');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const AUTHORIZATION = `Bearer ${jwt.sign({ sub: 'user-1' }, JWT_SECRET)}`;
@@ -179,6 +180,18 @@ test('an entitlement API 5xx fails open and logs a warning', async (t) => {
   assert.match(harness.warnings[0], /HTTP 503/);
 });
 
+test('a 4xx entitlement API fails closed before storage', async (t) => {
+  const harness = await createHarness(t, {
+    fetch: async () => entitlementResponse('free', 401),
+  });
+  const response = await postFile(harness.baseUrl);
+  const body = await response.json();
+
+  assert.equal(response.status, 403);
+  assert.equal(body.errorCode, 110);
+  assert.deepEqual(await storedEntries(harness.destPath), []);
+});
+
 test('a black-holed entitlement API times out, fails open, and logs a warning', async (t) => {
   const harness = await createHarness(t, {
     timeoutMs: 5,
@@ -192,6 +205,26 @@ test('a black-holed entitlement API times out, fails open, and logs a warning', 
   assert.equal((await response.json()).errorCode, 0);
   assert.equal(harness.warnings.length, 1);
   assert.match(harness.warnings[0], /timed out|aborted|abort/i);
+});
+
+test('a body-read timeout fails open, logs a warning, and stores the upload', async (t) => {
+  const harness = await createHarness(t, {
+    timeoutMs: 20,
+    fetch: async (_url, { signal }) => ({
+      status: 200,
+      json: () => new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    }),
+  });
+  const response = await postFile(harness.baseUrl);
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 0);
+  assert.deepEqual(await storedEntries(harness.destPath), ['tmp']);
+  assert.equal(harness.warnings.length, 1);
+  assert.match(harness.warnings[0], /body|aborted|abort|timeout/i);
 });
 
 test('an unknown plan does not bypass the entitlement gate', async (t) => {
@@ -210,4 +243,34 @@ test('GET requests do not call the entitlement API', async (t) => {
 
   assert.equal(response.status, 404);
   assert.equal(harness.calls.length, 0);
+});
+
+test('createApp wires the entitlement gate before Multer storage', async (t) => {
+  const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'koa-create-app-entitlement-test-'));
+  const calls = [];
+  const config = buildConfig(destPath);
+  const app = createApp({
+    config,
+    db: {},
+    entitlementFetch: async (url, request) => {
+      calls.push({ url, request });
+      return entitlementResponse('free');
+    },
+    logger: { warn() {} },
+  });
+  const server = app.listen(0);
+  await once(server, 'listening');
+
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(destPath, { recursive: true, force: true });
+  });
+
+  const response = await postFile(`http://127.0.0.1:${server.address().port}`);
+  const body = await response.json();
+
+  assert.equal(response.status, 403);
+  assert.equal(body.errorCode, 110);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(await storedEntries(destPath), []);
 });
