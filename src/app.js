@@ -3,7 +3,8 @@ const Router = require('koa-router');
 const views = require('koa-views');
 const path = require('path');
 const config = require('./config/appConfig');
-const jwtMiddleware = require('./middlewares/jwtMiddleware');
+const { createJwtMiddleware } = require('./middlewares/jwtMiddleware');
+const createUploadEntitlementMiddleware = require('./middlewares/uploadEntitlement');
 const { createBrowserCorsMiddleware } = require('./middlewares/browserCors');
 const createUploadMiddleware = require('./upload/progressAwareUploader');
 const { createProgressRouter, progressManager: defaultProgressManager } = require('./routes/progressRoutes');
@@ -19,7 +20,12 @@ function createApp(options = {}) {
   app.context.progressManager = progressManager;
 
   app.use(createBrowserCorsMiddleware(options));
-  app.use(jwtMiddleware);
+  app.use(createJwtMiddleware(appConfig));
+  app.use(createUploadEntitlementMiddleware(appConfig, {
+    fetch: options.entitlementFetch,
+    logger: options.logger,
+    timeoutMs: options.entitlementTimeoutMs,
+  }));
   app.use(createUploadMiddleware(appConfig, { progressManager }));
   app.use(views(path.join(__dirname, 'fileServer')));
 

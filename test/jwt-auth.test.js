@@ -6,6 +6,7 @@
 process.env.JWT_SECRET = 'test-secret-abc123';
 process.env.DESTINATION = process.env.DESTINATION || '/tmp/koa-auth-test-dest';
 process.env.IMG_SERVER = process.env.IMG_SERVER || 'https://example.com';
+process.env.HAPPYNOTES_API_BASE_URL = process.env.HAPPYNOTES_API_BASE_URL || 'https://api.example.com';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

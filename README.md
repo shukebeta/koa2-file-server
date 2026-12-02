@@ -13,6 +13,7 @@ Requirements:
 - Single file upload URI is **/api/upload**
 - Multiple file upload URI is **/api/uploadMulti**
 - You must send an `Authorization: Bearer <JWT>` header. Both upload URIs require it; a request with no header is rejected with `401`, and one with an invalid or expired token with `403`.
+- After JWT validation, the server checks the caller's entitlement at `GET /Entitlement/Status` on the HappyNotes API. A `free` account (including an expired premium account) receives HTTP `403` with `errorCode: 110` and no file is stored. If the entitlement API is unreachable or returns `5xx`, uploads are allowed and a warning is logged.
 
 The token is a JSON Web Token signed with the server's `JWT_SECRET`. This project does not mint tokens — issue them out of band (e.g. from your auth service) with the same secret the server is configured with.
 
@@ -165,6 +166,9 @@ here is an example of the content of .env file:
 
     # the api uri for multiple file upload
     API_URI_MULTI=/api/uploadMulti
+
+    # required at startup: HappyNotes API base URL for upload entitlement checks
+    HAPPYNOTES_API_BASE_URL=https://api.example.com
 
     # db config start (sole source of the DB connection; NODE_ENV need not be set)
     DB_HOST=yourhost

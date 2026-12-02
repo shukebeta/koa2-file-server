@@ -49,6 +49,17 @@ const config = {
   jwtSecret: validateRequiredString(process.env.JWT_SECRET, 'JWT_SECRET', true),
 
   /**
+   * Base URL for the HappyNotes API used to check upload entitlements.
+   * Must be configured so upload access is never silently detached from the
+   * account's entitlement service.
+   */
+  happyNotesApiBaseUrl: validateRequiredString(
+    process.env.HAPPYNOTES_API_BASE_URL,
+    'HAPPYNOTES_API_BASE_URL',
+    true,
+  ),
+
+  /**
    * Base URL for the image server hosting uploaded files.
    * Must be specified in environment variables; placeholder text as default to prompt configuration.
    */
