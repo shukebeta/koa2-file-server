@@ -22,6 +22,7 @@ function createUploadEntitlementMiddleware(config = {}, deps = {}) {
       return next();
     }
 
+    const signal = createTimeoutSignal(timeoutMs);
     let response;
     try {
       response = await fetchImpl(getEntitlementStatusUrl(config.happyNotesApiBaseUrl), {
@@ -30,7 +31,7 @@ function createUploadEntitlementMiddleware(config = {}, deps = {}) {
           Accept: 'application/json',
           Authorization: ctx.headers.authorization,
         },
-        signal: createTimeoutSignal(timeoutMs),
+        signal,
       });
     } catch (error) {
       warn(logger, `HappyNotes entitlement check failed; allowing upload: ${describeError(error)}`);
@@ -52,6 +53,11 @@ function createUploadEntitlementMiddleware(config = {}, deps = {}) {
     try {
       payload = await response.json();
     } catch (error) {
+      if (signal && signal.aborted) {
+        warn(logger, `HappyNotes entitlement response body read aborted; allowing upload: ${describeError(error)}`);
+        return next();
+      }
+
       warn(logger, `HappyNotes entitlement response could not be parsed: ${describeError(error)}`);
       return rejectUpload(ctx);
     }
