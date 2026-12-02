@@ -3,7 +3,7 @@ FROM node:20-alpine AS build-stage
 WORKDIR /app
 
 # Install pnpm
-RUN npm install -g pnpm
+RUN npm install -g pnpm@10
 
 # Copy the rest of the application code
 COPY ./src ./src
