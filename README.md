@@ -136,6 +136,12 @@ These endpoints are **not** JWT-guarded: the browser `EventSource` API cannot se
     # check the last section of this README file to setup an image server for showing the images you uploaded locally.
     # launch your browser and navigate to http://localhost:{the port number you set in your .env file}
 
+## Production nginx vhost
+
+The production vhost for `happynotes-img-uploader.shukebeta.com` is tracked at [`deploy/nginx/happynotes-img-uploader.conf`](deploy/nginx/happynotes-img-uploader.conf). Edit that vhost only through this repository; do not hand-edit the copy on Sydney2. The `nginx-happynotes-uploader.conf` and `nginx-updated-zhw-happynotes-img-uploader.conf` files are legacy examples, not production configuration.
+
+The `nginx-cors` pull-request check runs the app behind nginx. It derives a temporary TLS-free test copy of the tracked vhost, so CI never changes the production configuration.
+
 ## Config
 
 a sample file is located at [`.env.example`](.env.example)
