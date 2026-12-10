@@ -1,0 +1,22 @@
+name: Test production nginx CORS
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx-cors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run app and nginx CORS integration
+        run: ./scripts/test-nginx-cors.sh
