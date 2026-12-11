@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+export GIT_AUTHOR_NAME='Deploy wrapper test'
+export GIT_AUTHOR_EMAIL=test@example.invalid
+export GIT_COMMITTER_NAME='Deploy wrapper test'
+export GIT_COMMITTER_EMAIL=test@example.invalid
+
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WRAPPER_SOURCE="$ROOT_DIR/deploy-koa2-file-server"
 TMP_DIR=$(mktemp -d)
@@ -43,6 +48,8 @@ clone_case() {
   local case_dir="$TMP_DIR/$name"
   mkdir -p "$case_dir"
   git clone -q --branch master "$BARE_REPO" "$case_dir/repo"
+  git -C "$case_dir/repo" config user.email test@example.invalid
+  git -C "$case_dir/repo" config user.name 'Deploy wrapper test'
   printf '%s\n' "$case_dir"
 }
 

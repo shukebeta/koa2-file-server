@@ -164,7 +164,10 @@ expect_render_rejection() {
     exit 1
   fi
   grep -Fq 'DB_PASSWORD contains a backslash sequence' <<<"$output"
-  ! grep -Fq "$password" <<<"$output"
+  if grep -Fq -- "$password" <<<"$output"; then
+    printf 'unsupported DB_PASSWORD value was printed\n' >&2
+    exit 1
+  fi
   assert_no_restart "$case_dir"
   [[ ! -e "$case_dir/home/koa2-file-server/.env" ]]
 }
