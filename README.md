@@ -144,6 +144,8 @@ Production has one deployment path. From xps, run:
 
 The script uses the `MYSQL_PASSWORD`, `JWT_SECRET`, and `IMG_SERVER` values from sydney2's login environment. It updates the fast-forward-only checkout, renders the ignored `.env`, preserves the host-backed `/home/ubuntu/data/files` storage through `FILE_STORAGE_PATH`, checks environment key names before and after the restart, installs the tracked nginx vhost, and runs the browser-view upload probe. Secret values are never stored in this repository or printed by the deploy script.
 
+Before running it, the xps checkout must be clean and synchronized with a freshly fetched `origin/master`; the wrapper refuses to upload a script from a dirty or stale checkout. Compose-compatible host values containing ordinary backslashes are preserved; a value ending in a backslash or containing a backslash immediately before a single quote is rejected before `.env` is replaced.
+
 Do not hand-edit the production checkout's `docker-compose.yml`, `.env`, or nginx vhost. A failed nginx syntax check restores the previous vhost and leaves the deploy unsuccessful.
 
 ## Production nginx vhost

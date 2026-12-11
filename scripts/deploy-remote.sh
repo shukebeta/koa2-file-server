@@ -7,6 +7,12 @@ if [[ "$ENV_NAME" != staging && "$ENV_NAME" != production ]]; then
   exit 2
 fi
 
+EXPECTED_MASTER_SHA=${2:-}
+if [[ ! "$EXPECTED_MASTER_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  printf '[koa2 deploy] ERROR: expected origin/master commit is required\n' >&2
+  exit 2
+fi
+
 REMOTE_SCRIPT_PATH=$0
 REMOTE_PROJECT_DIR="${REMOTE_PROJECT_DIR:-${HOME}/koa2-file-server}"
 REPO_URL="${REPO_URL:-git@github.com:shukebeta/koa2-file-server.git}"
@@ -47,9 +53,17 @@ key_names() {
   ' "$1" | sort -u
 }
 
+validate_env_value() {
+  local key=$1
+  local value=$2
+
+  if [[ "$value" == *\\ || "$value" == *"\\'"* ]]; then
+    die "$key contains a backslash sequence that cannot be represented in the Compose env file"
+  fi
+}
+
 quote_env_value() {
   local value=$1
-  value=${value//\\/\\\\}
   value=${value//\'/\\\'}
   printf "'%s'" "$value"
 }
@@ -63,13 +77,16 @@ render_env() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
       DB_PASSWORD=sample-db-password)
+        validate_env_value DB_PASSWORD "$MYSQL_PASSWORD"
         printf 'DB_PASSWORD=%s\n' "$(quote_env_value "$MYSQL_PASSWORD")"
         ;;
       JWT_SECRET=\"sample-jwt-secret\")
+        validate_env_value JWT_SECRET "$JWT_SECRET"
         printf 'JWT_SECRET=%s\n' "$(quote_env_value "$JWT_SECRET")"
         ;;
       IMG_SERVER=sample-img-server)
         value=$(printf '%s' "$IMG_SERVER" | sed 's#\\/#/#g')
+        validate_env_value IMG_SERVER "$value"
         printf 'IMG_SERVER=%s\n' "$(quote_env_value "$value")"
         ;;
       *)
@@ -167,6 +184,8 @@ default_branch=${default_ref#origin/}
   || die "deployment checkout must be on $default_branch"
 git fetch origin "$default_branch"
 git merge --ff-only "origin/$default_branch"
+[[ "$(git rev-parse HEAD)" == "$EXPECTED_MASTER_SHA" ]] \
+  || die 'deployment checkout changed while syncing'
 assert_clean_checkout
 
 ENV_TEMPLATE=".env.$ENV_NAME"

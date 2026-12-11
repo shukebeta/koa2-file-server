@@ -22,6 +22,7 @@ jobs:
         run: |
           ./scripts/test-install-nginx-vhost.sh
           ./scripts/test-deploy-remote.sh
+          ./scripts/test-deploy-wrapper.sh
 
       - name: Run app and nginx CORS integration
         run: ./scripts/test-nginx-cors.sh

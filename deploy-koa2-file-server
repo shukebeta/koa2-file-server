@@ -27,9 +27,42 @@ REMOTE_SOURCE="$SCRIPT_DIR/scripts/deploy-remote.sh"
   exit 1
 }
 
+die() {
+  printf '[koa2 deploy] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_local_checkout() {
+  local status
+  local head
+  local origin_head
+
+  git -C "$SCRIPT_DIR" rev-parse --show-toplevel >/dev/null 2>&1 \
+    || die 'local deployment directory is not a git checkout'
+
+  if ! status=$(git -C "$SCRIPT_DIR" status --porcelain --untracked-files=all); then
+    die 'could not inspect the local deployment checkout'
+  fi
+  [[ -z "$status" ]] || die 'local deployment checkout has uncommitted changes'
+
+  git -C "$SCRIPT_DIR" fetch --quiet origin master \
+    || die 'could not refresh origin/master'
+  head=$(git -C "$SCRIPT_DIR" rev-parse --verify HEAD^{commit}) \
+    || die 'could not resolve local HEAD'
+  origin_head=$(git -C "$SCRIPT_DIR" rev-parse --verify refs/remotes/origin/master^{commit}) \
+    || die 'could not resolve origin/master'
+  [[ "$head" == "$origin_head" ]] \
+    || die 'local deployment checkout is not at origin/master'
+
+  LOCAL_MASTER_SHA=$origin_head
+}
+
+require_local_checkout
+EXPECTED_MASTER_SHA=$LOCAL_MASTER_SHA
+
 REMOTE_SCRIPT_NAME="deploy_koa2_file_server_$$.sh"
 scp "$REMOTE_SOURCE" "$REMOTE_SERVER:/tmp/$REMOTE_SCRIPT_NAME"
-ssh -t "$REMOTE_SERVER" "bash -l /tmp/$REMOTE_SCRIPT_NAME '$ENV_NAME'"
+ssh -t "$REMOTE_SERVER" "bash -l /tmp/$REMOTE_SCRIPT_NAME '$ENV_NAME' '$EXPECTED_MASTER_SHA'"
 
 if [[ "$ENV_NAME" == production ]]; then
   ssh e6420 .local/bin/happynotes-upload-probe
