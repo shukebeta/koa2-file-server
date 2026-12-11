@@ -1,55 +1,38 @@
-#!/bin/bash
-set -x -e
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+  printf 'Usage: %s machine-name staging|production\n' "$(basename "$0")" >&2
+}
+
+if [[ $# -ne 2 ]]; then
+  usage
+  exit 2
+fi
 
 REMOTE_SERVER=$1
 ENV_NAME=$2
+case "$ENV_NAME" in
+  staging|production) ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
 
-# Check if the remote server parameter is provided
-if [ -z "$REMOTE_SERVER" ] || [ -z "$ENV_NAME" ]; then
-   echo "Usage: $0 machine-name staging|production"
-   exit 1
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REMOTE_SOURCE="$SCRIPT_DIR/scripts/deploy-remote.sh"
+[[ -f "$REMOTE_SOURCE" ]] || {
+  printf 'remote deploy script not found: %s\n' "$REMOTE_SOURCE" >&2
+  exit 1
+}
+
+REMOTE_SCRIPT_NAME="deploy_koa2_file_server_$$.sh"
+scp "$REMOTE_SOURCE" "$REMOTE_SERVER:/tmp/$REMOTE_SCRIPT_NAME"
+ssh -t "$REMOTE_SERVER" "bash -l /tmp/$REMOTE_SCRIPT_NAME '$ENV_NAME'"
+
+if [[ "$ENV_NAME" == production ]]; then
+  ssh e6420 .local/bin/happynotes-upload-probe
 fi
 
-# Variables for remote server and project
-REMOTE_PROJECT_DIR="~/koa2-file-server"
-REMOTE_SCRIPT="deploy_koa2_file_server.sh"
-
-# Step 1: Create the deployment script locally
-cat << EOF > /tmp/$REMOTE_SCRIPT
-#!/bin/bash
-
-# Navigate to project directory, create if it doesn't exist
-mkdir -p $REMOTE_PROJECT_DIR
-cd $REMOTE_PROJECT_DIR
-
-# Pull the latest code from GitHub (master branch)
-if [ ! -d ".git" ]; then
-  git clone git@github.com:shukebeta/koa2-file-server.git .
-else
-  git pull origin master
-fi
-
-# Copy the environment file and update secrets from environment variables
-cp .env.${ENV_NAME} .env
-sed -i "s/sample-db-password/\${MYSQL_PASSWORD}/g" .env
-sed -i "s/sample-jwt-secret/\${JWT_SECRET}/g" .env
-sed -i "s/sample-img-server/\${IMG_SERVER}/g" .env
-
-# Build and restart the Docker containers
-docker compose build --no-cache
-docker compose down
-docker compose up -d
-docker rmi -f \$(docker images -f dangling=true -q)
-EOF
-
-# Step 2: Copy the deployment script to the remote machine
-scp /tmp/$REMOTE_SCRIPT $REMOTE_SERVER:/tmp/
-
-# Step 3: Run the script on the remote machine via SSH
-ssh -t $REMOTE_SERVER "bash -l /tmp/$REMOTE_SCRIPT"
-
-# Step 4: Clean up the script from the remote machine
-#ssh $REMOTE_SERVER "rm /tmp/$REMOTE_SCRIPT"
-
-echo "Deployment script executed on $REMOTE_SERVER."
-
+printf 'Deployment completed on %s (%s).\n' "$REMOTE_SERVER" "$ENV_NAME"

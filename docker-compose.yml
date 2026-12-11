@@ -4,8 +4,11 @@ services:
     restart: always
     container_name: file-server
     network_mode: host
+    env_file:
+      - path: .env
+        required: false
     volumes:
-      - /data/files:/data/files
+      - ${FILE_STORAGE_PATH:-/data/files}:/data/files
       - /tmp/uploadedFiles:/tmp/uploadedFiles
     expose:
       - "3000"

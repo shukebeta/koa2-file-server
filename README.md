@@ -136,6 +136,16 @@ These endpoints are **not** JWT-guarded: the browser `EventSource` API cannot se
     # check the last section of this README file to setup an image server for showing the images you uploaded locally.
     # launch your browser and navigate to http://localhost:{the port number you set in your .env file}
 
+## Production deployment
+
+Production has one deployment path. From xps, run:
+
+    ./deploy-koa2-file-server sydney2 production
+
+The script uses the `MYSQL_PASSWORD`, `JWT_SECRET`, and `IMG_SERVER` values from sydney2's login environment. It updates the fast-forward-only checkout, renders the ignored `.env`, preserves the host-backed `/home/ubuntu/data/files` storage through `FILE_STORAGE_PATH`, checks environment key names before and after the restart, installs the tracked nginx vhost, and runs the browser-view upload probe. Secret values are never stored in this repository or printed by the deploy script.
+
+Do not hand-edit the production checkout's `docker-compose.yml`, `.env`, or nginx vhost. A failed nginx syntax check restores the previous vhost and leaves the deploy unsuccessful.
+
 ## Production nginx vhost
 
 The production vhost for `happynotes-img-uploader.shukebeta.com` is tracked at [`deploy/nginx/happynotes-img-uploader.conf`](deploy/nginx/happynotes-img-uploader.conf). Edit that vhost only through this repository; do not hand-edit the copy on Sydney2. The `nginx-happynotes-uploader.conf` and `nginx-updated-zhw-happynotes-img-uploader.conf` files are legacy examples, not production configuration.
