@@ -58,6 +58,7 @@ render_env() {
   local template=$1
   local output=$2
   local line
+  local value
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
@@ -68,7 +69,8 @@ render_env() {
         printf 'JWT_SECRET=%s\n' "$(quote_env_value "$JWT_SECRET")"
         ;;
       IMG_SERVER=sample-img-server)
-        printf 'IMG_SERVER=%s\n' "$(quote_env_value "$IMG_SERVER")"
+        value=$(printf '%s' "$IMG_SERVER" | sed 's#\\/#/#g')
+        printf 'IMG_SERVER=%s\n' "$(quote_env_value "$value")"
         ;;
       *)
         printf '%s\n' "$line"
