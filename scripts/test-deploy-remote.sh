@@ -90,7 +90,7 @@ run_remote() {
     PATH="$BIN_DIR:$PATH" \
     MYSQL_PASSWORD='dummy$word' \
     JWT_SECRET='dummy-jwt' \
-    IMG_SERVER='https://img.example.invalid' \
+    IMG_SERVER='https:\/\/img.example.invalid' \
     DOCKER_LOG="$case_dir/docker.log" \
     MISSING_KEY="${MISSING_KEY:-}" \
     bash "$remote_script" staging
@@ -117,6 +117,7 @@ cp "$success_case/home/koa2-file-server/.env.staging" "$success_case/home/koa2-f
 run_remote "$success_case"
 [[ -z "$(git -C "$success_case/home/koa2-file-server" status --porcelain --untracked-files=all)" ]]
 grep -Fqx "DB_PASSWORD='dummy\$word'" "$success_case/home/koa2-file-server/.env"
+grep -Fqx "IMG_SERVER='https://img.example.invalid'" "$success_case/home/koa2-file-server/.env"
 grep -Fxq 'compose down' "$success_case/docker.log"
 grep -Fxq 'compose up -d' "$success_case/docker.log"
 
