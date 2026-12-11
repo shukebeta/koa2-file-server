@@ -31,7 +31,7 @@ BACKUP=$(mktemp "${TMPDIR:-/tmp}/koa2-nginx-vhost.XXXXXX")
 HAD_PREVIOUS=0
 
 cleanup() {
-  rm -f -- "$BACKUP"
+  rm -f -- "$BACKUP" || true
 }
 trap cleanup EXIT
 
@@ -40,7 +40,7 @@ if "$SUDO_BIN" test -e "$TARGET"; then
     printf 'vhost target is not a regular file: %s\n' "$TARGET" >&2
     exit 1
   fi
-  "$SUDO_BIN" cp -p -- "$TARGET" "$BACKUP"
+  "$SUDO_BIN" cat -- "$TARGET" > "$BACKUP"
   HAD_PREVIOUS=1
 fi
 

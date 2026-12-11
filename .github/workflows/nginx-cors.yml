@@ -18,5 +18,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Run deployment shell checks
+        run: |
+          ./scripts/test-install-nginx-vhost.sh
+          ./scripts/test-deploy-remote.sh
+
       - name: Run app and nginx CORS integration
         run: ./scripts/test-nginx-cors.sh
