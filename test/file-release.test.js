@@ -333,11 +333,13 @@ test('release keeps shared files and deletes the sole upload only when permitted
 });
 
 test('release routes enforce purpose and user binding, then return the service result', async (t) => {
+  let releaseCalls = 0;
   const service = {
     async listUserFiles(userId) {
       return [{ md5: `for-${userId}` }];
     },
     async releaseUserFile() {
+      releaseCalls += 1;
       return 'kept';
     },
   };
@@ -361,6 +363,19 @@ test('release routes enforce purpose and user binding, then return the service r
   });
   assert.equal(otherUser.status, 403);
 
+  const loginDelete = await fetch(`${baseUrl}/api/users/7/files/abc`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token(7, 'login')}` },
+  });
+  assert.equal(loginDelete.status, 403);
+
+  const otherUserDelete = await fetch(`${baseUrl}/api/users/7/files/abc`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token(8)}` },
+  });
+  assert.equal(otherUserDelete.status, 403);
+  assert.equal(releaseCalls, 0, 'unauthorized DELETE requests must not reach the release service');
+
   const valid = await fetch(`${baseUrl}/api/users/7/files`, {
     headers: { Authorization: `Bearer ${token(7)}` },
   });
@@ -373,4 +388,5 @@ test('release routes enforce purpose and user binding, then return the service r
   });
   assert.equal(released.status, 200);
   assert.equal((await released.json()).data.result, 'kept');
+  assert.equal(releaseCalls, 1);
 });

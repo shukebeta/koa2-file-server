@@ -46,6 +46,20 @@ async function prepareSchema(sequelize) {
   `);
 }
 
+async function listFilesRecursively(directory) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const fullPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listFilesRecursively(fullPath));
+    } else {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
 test('MySQL 8 release/upload race preserves every returned upload URL', { skip: !mysqlUrl }, async (t) => {
   const sequelize = new Sequelize.Sequelize(mysqlUrl, {
     logging: false,
@@ -123,5 +137,43 @@ test('MySQL 8 release/upload race preserves every returned upload URL', { skip: 
     assert.ok(['deleted', 'kept'].includes(releaseResult));
     const finalPath = path.join(root, uploadResult.path, `${uploadResult.md5}${uploadResult.fileExt}`);
     await assert.doesNotReject(fs.access(finalPath), `iteration ${iteration} returned a missing upload URL`);
+  }
+
+  for (let iteration = 0; iteration < 30; iteration += 1) {
+    await sequelize.query('DELETE FROM `FileUpload`');
+    await sequelize.query('DELETE FROM `Files`');
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.mkdir(root, { recursive: true });
+
+    const contents = `first-upload payload ${iteration}`;
+    const createUploadFile = async (folder, name) => {
+      const destination = path.join(root, 'tmp', 'uploadedFiles', folder, '22');
+      await fs.mkdir(destination, { recursive: true });
+      const uploadPath = path.join(destination, name);
+      await fs.writeFile(uploadPath, contents);
+      return {
+        path: uploadPath,
+        destination: `${destination}/`,
+        originalname: name,
+        filename: name,
+        size: Buffer.byteLength(contents),
+      };
+    };
+
+    const [firstUpload, secondUpload] = await Promise.all([
+      service.processSingleFile(await createUploadFile('11', 'first.txt'), db, undefined, '1'),
+      service.processSingleFile(await createUploadFile('33', 'second.txt'), db, undefined, '1'),
+    ]);
+
+    assert.equal(firstUpload.md5, secondUpload.md5, `iteration ${iteration} returned different MD5s`);
+    const fileRows = await files.findAll();
+    const uploadRows = await fileUploads.findAll();
+    assert.equal(fileRows.length, 1, `iteration ${iteration} created multiple Files rows`);
+    assert.equal(Number(fileRows[0].refCount), 2, `iteration ${iteration} has the wrong RefCount`);
+    assert.equal(uploadRows.length, 1, `iteration ${iteration} created multiple FileUpload rows`);
+    assert.equal(Number(uploadRows[0].uploadCount), 2, `iteration ${iteration} has the wrong UploadCount`);
+    const storedFiles = await listFilesRecursively(root);
+    assert.equal(storedFiles.length, 1, `iteration ${iteration} left an orphan file: ${storedFiles.join(', ')}`);
+    await assert.doesNotReject(fs.access(storedFiles[0]), `iteration ${iteration} lost the stored file`);
   }
 });

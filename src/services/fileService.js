@@ -128,6 +128,20 @@ class FileService {
     });
   }
 
+  isLockDeadlockError(error) {
+    const candidates = [error, error && error.parent, error && error.original];
+    return candidates.some((candidate) => {
+      if (!candidate) {
+        return false;
+      }
+      return Number(candidate.errno) === 1213 || candidate.code === 'ER_LOCK_DEADLOCK';
+    });
+  }
+
+  isFirstUploadRaceError(error) {
+    return this.isMd5UniqueConstraintError(error) || this.isLockDeadlockError(error);
+  }
+
   /**
    * Calculates MD5 hash for a file.
    * @param {string} filePath - Path to the file.
@@ -423,6 +437,7 @@ class FileService {
 
     const md5Hash = this.calculateFileHash(file.path);
     let attempt = 0;
+    const abandonedStoredPaths = new Set();
 
     while (true) {
       let newlyStoredPath = null;
@@ -457,6 +472,19 @@ class FileService {
 
         await this.cleanUploadDir(file);
 
+        const finalStoredPath = this.getStoredFilePath(fileRecord);
+        for (const abandonedPath of abandonedStoredPaths) {
+          if (abandonedPath === finalStoredPath) {
+            continue;
+          }
+          try {
+            await this.removeStoredFile(abandonedPath);
+          } catch (cleanupError) {
+            console.warn('Failed to cleanup an abandoned race file:', cleanupError);
+          }
+        }
+        abandonedStoredPaths.clear();
+
         // Add URL to the response
         const fileData = typeof fileRecord.toJSON === 'function'
           ? fileRecord.toJSON()
@@ -471,9 +499,10 @@ class FileService {
 
         return fileData;
       } catch (error) {
+        const isRaceError = this.isFirstUploadRaceError(error);
         if (!transactionSucceeded && newlyStoredPath) {
           let winner = null;
-          if (this.isMd5UniqueConstraintError(error)) {
+          if (isRaceError) {
             try {
               winner = await this.findExistingFile(md5Hash, db);
             } catch (lookupError) {
@@ -481,19 +510,22 @@ class FileService {
             }
           }
 
-          const isUniqueRace = this.isMd5UniqueConstraintError(error);
-          const shouldRemoveNewFile = !isUniqueRace
-            || (winner && this.getStoredFilePath(winner) !== newlyStoredPath);
-          if (shouldRemoveNewFile) {
+          const winnerPath = winner && this.getStoredFilePath(winner);
+          if (!isRaceError || (winnerPath && winnerPath !== newlyStoredPath)) {
             try {
               await this.removeStoredFile(newlyStoredPath);
             } catch (cleanupError) {
               console.warn('Failed to cleanup a newly stored file:', cleanupError);
             }
+          } else if (!winnerPath) {
+            // The surviving transaction may not have committed yet. Defer
+            // cleanup until the retry identifies the winner, so a colliding
+            // random directory can never make the loser delete its file.
+            abandonedStoredPaths.add(newlyStoredPath);
           }
         }
 
-        if (this.isMd5UniqueConstraintError(error) && attempt === 0) {
+        if (isRaceError && attempt === 0) {
           attempt += 1;
           continue;
         }
