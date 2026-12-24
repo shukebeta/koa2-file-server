@@ -3,6 +3,7 @@ const path = require('path');
 const { SuccessResult, ErrorResult } = require('../api/ApiResult');
 const DefaultFileService = require('../services/fileService');
 const { createDirectory: defaultCreateDirectory } = require('../lib/utils');
+const { NAME_IDENTIFIER_CLAIM } = require('../lib/userIdentity');
 
 function createUploadMiddleware(config = {}, deps = {}) {
   const fileService = deps.fileService || new (deps.FileService || DefaultFileService)(config);
@@ -87,7 +88,8 @@ function createUploadMiddleware(config = {}, deps = {}) {
       }
 
       const maxNarrowSideOverride = ctx.query.maxNarrowSide || (ctx.request.body && ctx.request.body.maxNarrowSide);
-      const data = await fileService.processFiles(files, ctx.db, maxNarrowSideOverride);
+      const userId = ctx.state.user && ctx.state.user[NAME_IDENTIFIER_CLAIM];
+      const data = await fileService.processFiles(files, ctx.db, maxNarrowSideOverride, userId);
 
       if (activeProgressManager && uploadId) {
         activeProgressManager.complete(uploadId, {

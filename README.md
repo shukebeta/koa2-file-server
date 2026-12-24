@@ -115,6 +115,29 @@ Response:
         ]
     }
     
+## Per-user file release
+
+The HappyNotes API owns the `FileUpload` table migration. It contains `Id`,
+`FileId` (the `Files.Id` value), `UserId`, `UploadCount`, `CreatedAt`, and
+`UpdatedAt` (Unix seconds), with a unique `(FileId, UserId)` pair. Each upload
+increments `Files.RefCount` and the matching user's `UploadCount` when the JWT
+contains a positive integer
+`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier` claim.
+Uploads without that claim, or while the optional table is unavailable, remain
+retained without attribution.
+
+The file-release endpoints require a JWT signed with `JWT_SECRET` containing
+`purpose: "file-release"` and the same numeric nameidentifier as the `{userId}`
+path parameter. Normal login tokens are not accepted.
+
+- **GET** `/api/users/{userId}/files` returns `data: [{ "md5": "..." }]` for
+  that user's attributed files.
+- **DELETE** `/api/users/{userId}/files/{md5}?deleteFile=true|false` removes
+  that user's attribution and returns `data: { "result": "deleted" | "kept" | "absent" }`.
+  The physical file and `Files` row are deleted only when `deleteFile=true`,
+  that user is the sole uploader, and `Files.RefCount` equals their
+  `UploadCount`; otherwise the file is kept and its reference count is reduced.
+
 ## Upload progress (optional)
 
 To track an in-flight upload, generate a random `uploadId` on the client and send it with the upload request — either as a `?uploadId=<id>` query parameter (which also enables live transfer progress) or as an `uploadId` form field. The demo page at `/` shows one way. Two endpoints are keyed on that id:
