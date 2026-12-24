@@ -39,6 +39,8 @@ async function setup(t) {
 
   const destination = `${destPath}/tmp/uploadedFiles/99/99/`;
   await fs.mkdir(destination, { recursive: true });
+  await fs.mkdir(`${destPath}/12/34/`, { recursive: true });
+  await fs.writeFile(`${destPath}/12/34/existingmd5hash.png`, Buffer.from('already stored bytes'));
   const srcPath = `${destination}new-upload.png`;
   await fs.writeFile(srcPath, Buffer.from('identical content bytes'));
   const { size } = await fs.stat(srcPath);

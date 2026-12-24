@@ -4,6 +4,7 @@ const sharp = require('sharp');
 const heicConvert = require('heic-convert');
 const fs = require('fs').promises;
 const { createDirectory, moveFile, removeDir } = require('../lib/utils');
+const { normalizeUserId } = require('../lib/userIdentity');
 
 /**
  * Service for handling file processing and database operations related to file uploads.
@@ -15,6 +16,39 @@ class FileService {
     this.imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.heic'];
     this.heicQuality = 0.7;
     this.thumbnailSize = 320;
+  }
+
+  transactionOptions(options = {}, transaction) {
+    if (!transaction) {
+      return options;
+    }
+
+    return { ...options, transaction };
+  }
+
+  lockOptions(transaction) {
+    if (!transaction) {
+      return {};
+    }
+
+    const options = { transaction };
+    if (transaction.LOCK && transaction.LOCK.UPDATE) {
+      options.lock = transaction.LOCK.UPDATE;
+    } else {
+      options.lock = 'UPDATE';
+    }
+    return options;
+  }
+
+  async runInTransaction(db, callback) {
+    if (db && db.sequelize && typeof db.sequelize.transaction === 'function') {
+      return db.sequelize.transaction(callback);
+    }
+    return callback(null);
+  }
+
+  fileUploadsModel(db) {
+    return db && (db.fileUploads || db.fileUpload);
   }
 
   /**
@@ -37,6 +71,75 @@ class FileService {
     } catch (error) {
       throw new Error(`Failed to clean upload directory: ${error.message}`);
     }
+  }
+
+  getStoredFilePath(fileRecord) {
+    return path.join(this.config.destPath, fileRecord.path, `${fileRecord.md5}${fileRecord.fileExt}`);
+  }
+
+  async storedFileExists(fileRecord) {
+    try {
+      await fs.access(this.getStoredFilePath(fileRecord));
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  async removeStoredFile(filePath) {
+    try {
+      await fs.unlink(filePath);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+
+  isMissingFileUploadTableError(error) {
+    const candidates = [error, error && error.parent, error && error.original];
+    return candidates.some((candidate) => {
+      if (!candidate) {
+        return false;
+      }
+      const errno = Number(candidate.errno);
+      const code = candidate.code;
+      const message = candidate.sqlMessage || candidate.message || '';
+      const missingTable = errno === 1146 || code === 'ER_NO_SUCH_TABLE';
+      return missingTable && (!message || /FileUpload/i.test(message));
+    });
+  }
+
+  isMd5UniqueConstraintError(error) {
+    const candidates = [error, error && error.parent, error && error.original];
+    return candidates.some((candidate) => {
+      if (!candidate) {
+        return false;
+      }
+      const fields = candidate.fields ? Object.keys(candidate.fields).join(' ') : '';
+      const message = candidate.sqlMessage || candidate.message || '';
+      const isDuplicate = candidate.name === 'SequelizeUniqueConstraintError'
+        || candidate.code === 'ER_DUP_ENTRY'
+        || /duplicate entry/i.test(message);
+      return isDuplicate && /md5/i.test(`${fields} ${message}`);
+    });
+  }
+
+  isLockDeadlockError(error) {
+    const candidates = [error, error && error.parent, error && error.original];
+    return candidates.some((candidate) => {
+      if (!candidate) {
+        return false;
+      }
+      return Number(candidate.errno) === 1213 || candidate.code === 'ER_LOCK_DEADLOCK';
+    });
+  }
+
+  isFirstUploadRaceError(error) {
+    return this.isMd5UniqueConstraintError(error) || this.isLockDeadlockError(error);
   }
 
   /**
@@ -71,8 +174,8 @@ class FileService {
    * @param {Object} db - Database context.
    * @returns {Promise<Object|null>} Existing file record or null.
    */
-  async findExistingFile(md5Hash, db) {
-    return await db.files.findOne({ where: { md5: md5Hash } });
+  async findExistingFile(md5Hash, db, options = {}) {
+    return await db.files.findOne({ where: { md5: md5Hash }, ...options });
   }
 
   /**
@@ -82,17 +185,19 @@ class FileService {
    * @param {Object} db - Database context.
    * @returns {Promise<Object>} Updated file record.
    */
-  async updateExistingFile(existingFile, uploadedFile, db) {
+  async updateExistingFile(existingFile, uploadedFile, db, transaction) {
     const timestamp = this.getCurrentTimestamp();
-    
+
     await db.files.update({
       refCount: db.sequelize.literal('RefCount + 1'),
       updatedAt: timestamp,
       fileName: uploadedFile.originalname
-    }, { where: { id: existingFile.id } });
+    }, this.transactionOptions({ where: { id: existingFile.id } }, transaction));
 
     // Update local object to match database
-    existingFile.refCount += 1;
+    if (existingFile.refCount !== null && existingFile.refCount !== undefined) {
+      existingFile.refCount = Number(existingFile.refCount) + 1;
+    }
     existingFile.updatedAt = timestamp;
     existingFile.fileName = uploadedFile.originalname;
 
@@ -199,11 +304,12 @@ class FileService {
    * @param {string} fileExtension - File extension.
    * @param {string} originalName - Original filename.
    * @param {Object} db - Database context.
+   * @param {Object} [transaction] - Optional Sequelize transaction.
    * @returns {Promise<Object>} Created file record.
    */
-  async createNewFileRecord(filePath, md5Hash, fileExtension, originalName, db) {
+  async createNewFileRecord(filePath, md5Hash, fileExtension, originalName, db, transaction) {
     const timestamp = this.getCurrentTimestamp();
-    
+
     return await db.files.create({
       id: 0,
       path: filePath,
@@ -213,7 +319,7 @@ class FileService {
       fileName: originalName,
       createdAt: timestamp,
       updatedAt: null
-    });
+    }, this.transactionOptions({}, transaction));
   }
 
   /**
@@ -222,30 +328,38 @@ class FileService {
    * @param {string} md5Hash - MD5 hash of the file.
    * @param {Object} db - Database context.
    * @param {number} [maxNarrowSideOverride] - Optional override for max narrow side dimension.
+   * @param {Object} [options] - Optional transaction and storage callback options.
    * @returns {Promise<Object>} Created file record.
    */
-  async processNewFile(file, md5Hash, db, maxNarrowSideOverride) {
-    const storagePath = this.getHashDir();
+  async processNewFile(file, md5Hash, db, maxNarrowSideOverride, options = {}) {
+    const storagePath = options.storagePath || this.getHashDir();
     let fileExtension = path.extname(file.filename || file.originalname);
     const destinationDir = path.join(this.config.destPath, storagePath);
-    
+
     await createDirectory(destinationDir);
-    
+    let fullOutputPath;
+
     if (this.isImageFile(fileExtension)) {
       // For images, determine final extension first (HEIC -> JPG conversion)
       if (fileExtension.toLowerCase() === '.heic') {
         fileExtension = '.jpg';
       }
-      
+
       const fileName = `${md5Hash}${fileExtension}`;
-      const fullOutputPath = path.join(destinationDir, fileName);
-      
+      fullOutputPath = path.join(destinationDir, fileName);
+
       // Process image files (rotation, format conversion, and resizing)
+      if (options.onStoredPath) {
+        options.onStoredPath(fullOutputPath);
+      }
       await this.processImageFile(file, fullOutputPath, fileExtension, maxNarrowSideOverride);
     } else {
       // Handle non-image files
       const fileName = `${md5Hash}${fileExtension}`;
-      const fullOutputPath = path.join(destinationDir, fileName);
+      fullOutputPath = path.join(destinationDir, fileName);
+      if (options.onStoredPath) {
+        options.onStoredPath(fullOutputPath);
+      }
       await moveFile(file.path, fullOutputPath);
     }
 
@@ -254,8 +368,58 @@ class FileService {
       md5Hash,
       fileExtension,
       file.originalname,
-      db
+      db,
+      options.transaction
     );
+  }
+
+  async restoreExistingFile(file, existingFile, maxNarrowSideOverride) {
+    const outputPath = this.getStoredFilePath(existingFile);
+    await createDirectory(path.dirname(outputPath));
+
+    if (this.isImageFile(existingFile.fileExt)) {
+      await this.processImageFile(file, outputPath, existingFile.fileExt, maxNarrowSideOverride);
+    } else {
+      await moveFile(file.path, outputPath);
+    }
+  }
+
+  async recordUserUpload(fileRecord, rawUserId, db, transaction) {
+    const userId = normalizeUserId(rawUserId);
+    const fileUploads = this.fileUploadsModel(db);
+    if (userId === null || !fileUploads) {
+      return false;
+    }
+
+    try {
+      const lookupOptions = {
+        where: { fileId: fileRecord.id, userId },
+        ...this.lockOptions(transaction)
+      };
+      const existingUpload = await fileUploads.findOne(lookupOptions);
+      const timestamp = this.getCurrentTimestamp();
+
+      if (existingUpload) {
+        await fileUploads.update({
+          uploadCount: db.sequelize.literal('UploadCount + 1'),
+          updatedAt: timestamp
+        }, this.transactionOptions({ where: { id: existingUpload.id } }, transaction));
+      } else {
+        await fileUploads.create({
+          fileId: fileRecord.id,
+          userId,
+          uploadCount: 1,
+          createdAt: timestamp,
+          updatedAt: null
+        }, this.transactionOptions({}, transaction));
+      }
+      return true;
+    } catch (error) {
+      if (this.isMissingFileUploadTableError(error)) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -263,47 +427,192 @@ class FileService {
    * @param {Object} file - File object from multer.
    * @param {Object} db - Database context.
    * @param {number} [maxNarrowSideOverride] - Optional override for max narrow side dimension.
+   * @param {number|string} [rawUserId] - The uploader's nameidentifier claim.
    * @returns {Promise<Object>} Processed file record with URL.
    */
-  async processSingleFile(file, db, maxNarrowSideOverride) {
+  async processSingleFile(file, db, maxNarrowSideOverride, rawUserId) {
     if (!file) {
       return null;
     }
 
-    try {
-      const md5Hash = this.calculateFileHash(file.path);
-      let fileRecord = await this.findExistingFile(md5Hash, db);
+    const md5Hash = this.calculateFileHash(file.path);
+    let attempt = 0;
+    const abandonedStoredPaths = new Set();
 
-      if (fileRecord) {
-        // File already exists, update reference count
-        await this.cleanUploadDir(file);
-        fileRecord = await this.updateExistingFile(fileRecord, file, db);
-      } else {
-        // New file, process and store
-        fileRecord = await this.processNewFile(file, md5Hash, db, maxNarrowSideOverride);
-        await this.cleanUploadDir(file);
-      }
-
-      // Add URL to the response
-      const fileData = fileRecord.toJSON();
-      fileData.url = `${this.config.imgServer}/${this.thumbnailSize}${fileData.path}${fileData.md5}${fileData.fileExt}`;
-      // Surface the multer file's original name and byte size so clients
-      // (e.g. demo.html's displayResults) can show them. The model stores the
-      // name as `fileName` and persists no size; these client-facing aliases
-      // are populated from the upload, not the DB.
-      fileData.originalName = file.originalname;
-      fileData.fileSize = file.size;
-
-      return fileData;
-    } catch (error) {
-      // Ensure cleanup happens even if processing fails
+    while (true) {
+      let newlyStoredPath = null;
+      let transactionSucceeded = false;
       try {
+        const fileRecord = await this.runInTransaction(db, async (transaction) => {
+          const lookupOptions = {
+            where: { md5: md5Hash },
+            ...this.lockOptions(transaction)
+          };
+          let existingFile = await db.files.findOne(lookupOptions);
+
+          if (existingFile) {
+            if (!(await this.storedFileExists(existingFile))) {
+              await this.restoreExistingFile(file, existingFile, maxNarrowSideOverride);
+            }
+            await this.updateExistingFile(existingFile, file, db, transaction);
+            await this.recordUserUpload(existingFile, rawUserId, db, transaction);
+            return existingFile;
+          }
+
+          const newFile = await this.processNewFile(file, md5Hash, db, maxNarrowSideOverride, {
+            transaction,
+            onStoredPath: (storedPath) => {
+              newlyStoredPath = storedPath;
+            }
+          });
+          await this.recordUserUpload(newFile, rawUserId, db, transaction);
+          return newFile;
+        });
+        transactionSucceeded = true;
+
         await this.cleanUploadDir(file);
-      } catch (cleanupError) {
-        console.warn('Failed to cleanup after processing error:', cleanupError);
+
+        const finalStoredPath = this.getStoredFilePath(fileRecord);
+        for (const abandonedPath of abandonedStoredPaths) {
+          if (abandonedPath === finalStoredPath) {
+            continue;
+          }
+          try {
+            await this.removeStoredFile(abandonedPath);
+          } catch (cleanupError) {
+            console.warn('Failed to cleanup an abandoned race file:', cleanupError);
+          }
+        }
+        abandonedStoredPaths.clear();
+
+        // Add URL to the response
+        const fileData = typeof fileRecord.toJSON === 'function'
+          ? fileRecord.toJSON()
+          : { ...fileRecord };
+        fileData.url = `${this.config.imgServer}/${this.thumbnailSize}${fileData.path}${fileData.md5}${fileData.fileExt}`;
+        // Surface the multer file's original name and byte size so clients
+        // (e.g. demo.html's displayResults) can show them. The model stores the
+        // name as `fileName` and persists no size; these client-facing aliases
+        // are populated from the upload, not the DB.
+        fileData.originalName = file.originalname;
+        fileData.fileSize = file.size;
+
+        return fileData;
+      } catch (error) {
+        const isRaceError = this.isFirstUploadRaceError(error);
+        if (!transactionSucceeded && newlyStoredPath) {
+          let winner = null;
+          if (isRaceError) {
+            try {
+              winner = await this.findExistingFile(md5Hash, db);
+            } catch (lookupError) {
+              console.warn('Failed to inspect the winning duplicate file:', lookupError);
+            }
+          }
+
+          const winnerPath = winner && this.getStoredFilePath(winner);
+          if (!isRaceError || (winnerPath && winnerPath !== newlyStoredPath)) {
+            try {
+              await this.removeStoredFile(newlyStoredPath);
+            } catch (cleanupError) {
+              console.warn('Failed to cleanup a newly stored file:', cleanupError);
+            }
+          } else if (!winnerPath) {
+            // The surviving transaction may not have committed yet. Defer
+            // cleanup until the retry identifies the winner, so a colliding
+            // random directory can never make the loser delete its file.
+            abandonedStoredPaths.add(newlyStoredPath);
+          }
+        }
+
+        if (isRaceError && attempt === 0) {
+          attempt += 1;
+          continue;
+        }
+
+        // Ensure cleanup happens even if processing fails.
+        try {
+          await this.cleanUploadDir(file);
+        } catch (cleanupError) {
+          console.warn('Failed to cleanup after processing error:', cleanupError);
+        }
+        throw error;
       }
-      throw error;
     }
+  }
+
+  async listUserFiles(userId, db) {
+    const fileUploads = this.fileUploadsModel(db);
+    if (!fileUploads) {
+      throw new Error('FileUpload model is unavailable');
+    }
+
+    const rows = await fileUploads.findAll({
+      where: { userId },
+      include: [{
+        model: db.files,
+        as: 'file',
+        attributes: ['md5'],
+        required: true
+      }]
+    });
+
+    return rows.map((row) => ({ md5: row.file.md5 }));
+  }
+
+  async releaseUserFile(userId, md5Hash, deleteFile, db) {
+    const fileUploads = this.fileUploadsModel(db);
+    if (!fileUploads) {
+      throw new Error('FileUpload model is unavailable');
+    }
+
+    return this.runInTransaction(db, async (transaction) => {
+      const file = await db.files.findOne({
+        where: { md5: md5Hash },
+        ...this.lockOptions(transaction)
+      });
+      if (!file) {
+        return 'absent';
+      }
+
+      const upload = await fileUploads.findOne({
+        where: { fileId: file.id, userId },
+        ...this.lockOptions(transaction)
+      });
+      if (!upload) {
+        return 'absent';
+      }
+
+      const remainingUploads = await fileUploads.count(
+        this.transactionOptions({ where: { fileId: file.id } }, transaction)
+      );
+      const uploadCount = Number(upload.uploadCount);
+      const refCount = file.refCount === null || file.refCount === undefined
+        ? null
+        : Number(file.refCount);
+      const canDelete = deleteFile
+        && remainingUploads === 1
+        && refCount !== null
+        && Number.isSafeInteger(uploadCount)
+        && refCount === uploadCount;
+
+      if (canDelete) {
+        // The file must be unlinked before the transaction commits. ENOENT is
+        // already the desired filesystem state; all other errors roll back.
+        await this.removeStoredFile(this.getStoredFilePath(file));
+        await fileUploads.destroy(this.transactionOptions({ where: { id: upload.id } }, transaction));
+        await db.files.destroy(this.transactionOptions({ where: { id: file.id } }, transaction));
+        return 'deleted';
+      }
+
+      if (refCount !== null && Number.isSafeInteger(uploadCount)) {
+        await db.files.update({
+          refCount: db.sequelize.literal(`RefCount - ${uploadCount}`)
+        }, this.transactionOptions({ where: { id: file.id } }, transaction));
+      }
+      await fileUploads.destroy(this.transactionOptions({ where: { id: upload.id } }, transaction));
+      return 'kept';
+    });
   }
 
   /**
@@ -312,9 +621,10 @@ class FileService {
    * @param {Object|Array} files - Single file or array of file objects from multer.
    * @param {Object} db - Database context for operations.
    * @param {number} [maxNarrowSideOverride] - Optional override for max narrow side dimension.
+   * @param {number|string} [rawUserId] - The uploader's nameidentifier claim.
    * @returns {Promise<Array>} Array of processed file metadata with URLs.
    */
-  async processFiles(files, db, maxNarrowSideOverride) {
+  async processFiles(files, db, maxNarrowSideOverride, rawUserId) {
     // Normalize input to array
     const fileArray = Array.isArray(files) ? files : [files];
     
@@ -328,7 +638,7 @@ class FileService {
     // Process each file and collect results
     const results = [];
     for (const file of validFiles) {
-      const processedFile = await this.processSingleFile(file, db, maxNarrowSideOverride);
+      const processedFile = await this.processSingleFile(file, db, maxNarrowSideOverride, rawUserId);
       if (processedFile) {
         results.push(processedFile);
       }
