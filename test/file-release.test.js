@@ -48,7 +48,10 @@ function createMemoryDb({ files = [], uploads = [], missingUploadTable = false }
   const db = {
     sequelize: {
       literal,
-      async transaction(callback) {
+      async transaction(optionsOrCallback, maybeCallback) {
+        const callback = typeof optionsOrCallback === 'function'
+          ? optionsOrCallback
+          : maybeCallback;
         return callback({ LOCK: { UPDATE: 'UPDATE' } });
       },
     },
@@ -221,10 +224,60 @@ test('a duplicate upload restores a missing stored file at its recorded path', a
   };
   const db = createMemoryDb({ files: [record] });
 
-  const response = await createUpload(t, service, db, { userId: '7', contents });
+  const response = await createUpload(t, service, db, {
+    userId: '7',
+    name: 'payload.png',
+    contents,
+  });
   const storedPath = path.join(root, record.path, `${md5}.txt`);
   assert.equal(await fs.readFile(storedPath, 'utf8'), contents);
+  await assert.rejects(fs.stat(path.join(root, record.path, `${md5}.png`)), { code: 'ENOENT' });
   assert.equal(response.refCount, 2);
+});
+
+test('a processing failure never overwrites existing stored content', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'file-release-processing-failure-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const service = new FileService({ destPath: root, imgServer: 'https://example.com', maxImageNarrowSide: 1600 });
+  const existingBytes = 'existing stored bytes';
+  const uploadBytes = 'candidate bytes that fail processing';
+  const md5Hash = crypto.createHash('md5').update(uploadBytes).digest('hex');
+  const storedPath = path.join(root, '12', '34');
+  await fs.mkdir(storedPath, { recursive: true });
+  const finalPath = path.join(storedPath, `${md5Hash}.png`);
+  await fs.writeFile(finalPath, existingBytes);
+
+  const record = { id: 51, path: '/12/34/', md5: md5Hash, fileExt: '.png', refCount: 1 };
+  const db = createMemoryDb({ files: [record] });
+  const originalFindOne = db.files.findOne;
+  let firstLookup = true;
+  db.files.findOne = async (options) => {
+    if (firstLookup && options.where.md5 === md5Hash) {
+      firstLookup = false;
+      return null;
+    }
+    return originalFindOne(options);
+  };
+  service.processImageFile = async () => {
+    throw new Error('processing failed');
+  };
+
+  const destination = path.join(root, 'tmp', 'uploadedFiles', 'upload-failure');
+  await fs.mkdir(destination, { recursive: true });
+  const sourcePath = path.join(destination, 'broken.png');
+  await fs.writeFile(sourcePath, uploadBytes);
+  const file = {
+    path: sourcePath,
+    destination,
+    originalname: 'broken.png',
+    filename: 'broken.png',
+    size: Buffer.byteLength(uploadBytes),
+  };
+
+  await assert.rejects(service.processSingleFile(file, db), /processing failed/);
+  assert.equal(await fs.readFile(finalPath, 'utf8'), existingBytes);
+  assert.equal(db._rows.files.length, 1);
+  await assert.rejects(fs.stat(destination), { code: 'ENOENT' });
 });
 
 test('an MD5 unique race removes only the losing stored path and retries the winner', async (t) => {

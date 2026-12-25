@@ -34,10 +34,12 @@ function buildConfig(destPath) {
   };
 }
 
-function createMockFileService() {
+function createMockFileService(destPath) {
   return {
-    getHashDir() {
-      return '/00/00/';
+    async createUploadDir() {
+      const uploadRoot = path.join(destPath, 'tmp', 'uploadedFiles');
+      await fs.mkdir(uploadRoot, { recursive: true });
+      return fs.mkdtemp(path.join(uploadRoot, 'upload-'));
     },
     async processFiles(files) {
       return files.map((file) => ({
@@ -77,7 +79,7 @@ async function createHarness(t, options = {}) {
     timeoutMs: options.timeoutMs,
   }));
   app.use(createUploadMiddleware(config, {
-    fileService: createMockFileService(),
+    fileService: createMockFileService(destPath),
   }));
 
   const server = app.listen(0);

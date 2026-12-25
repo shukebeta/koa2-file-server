@@ -34,9 +34,8 @@ async function writePng(filePath, width, height) {
 }
 
 // Builds a real FileService pointed at a tmp destPath, plus a multer-shaped
-// `file`. The destination mirrors what progressAwareUploader produces —
-// `destPath + '/tmp/uploadedFiles' + getHashDir()` — including the trailing
-// slash that cleanUploadDir()'s regex relies on.
+// `file`. The destination is a disposable per-file upload directory like the
+// one progressAwareUploader creates.
 async function setup(t, { name = 'tall.png', width = 100, height = 400, bytes } = {}) {
   const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'fs-dest-'));
   t.after(() => fs.rm(destPath, { recursive: true, force: true }));
