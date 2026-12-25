@@ -1,5 +1,6 @@
 .idea
 .env
+.deployment-environment
 coverage/
 npm-debug.log
 /node_modules/
