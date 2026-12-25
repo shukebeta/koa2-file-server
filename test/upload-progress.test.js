@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
@@ -114,6 +115,72 @@ async function uploadDirectories(destPath) {
   }
 }
 
+async function waitFor(predicate, { timeoutMs = 2_000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+
+  return Boolean(await predicate());
+}
+
+async function abortMultipartUpload(baseUrl, fileService, uploadId) {
+  const boundary = '----koa-aborted-upload-test';
+  const fileName = 'partial.txt';
+  const partialContents = 'partial upload contents\n'.repeat(4_096);
+  const multipartPrefix = [
+    `--${boundary}`,
+    `Content-Disposition: form-data; name="img"; filename="${fileName}"`,
+    'Content-Type: text/plain',
+    '',
+    partialContents,
+  ].join('\r\n');
+  const multipartSuffix = `\r\n--${boundary}--\r\n`;
+  const fullBodyLength = Buffer.byteLength(multipartPrefix + multipartSuffix);
+  const target = new URL(`${baseUrl}/api/upload?uploadId=${encodeURIComponent(uploadId)}`);
+
+  const request = http.request({
+    hostname: target.hostname,
+    port: target.port,
+    path: `${target.pathname}${target.search}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': `multipart/form-data; boundary=${boundary}`,
+      'Content-Length': fullBodyLength,
+    },
+  });
+  request.on('error', () => {
+    // Destroying a request before receiving a response commonly emits ECONNRESET.
+  });
+
+  request.write(multipartPrefix);
+
+  const partialFileExisted = await waitFor(async () => {
+    const [uploadDir] = fileService.destinations;
+    if (!uploadDir) {
+      return false;
+    }
+
+    try {
+      const file = await fs.stat(path.join(uploadDir, fileName));
+      return file.isFile() && file.size > 0;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  });
+
+  request.destroy();
+  await new Promise((resolve) => request.once('close', resolve));
+
+  return { partialFileExisted };
+}
+
 async function postFiles(url, files, fields = {}) {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) {
@@ -206,6 +273,27 @@ test('Multer size rejection removes the created temp directory', async (t) => {
   assert.equal(response.status, 200);
   assert.equal(body.errorCode, 9113);
   assert.equal(harness.fileService.destinations.length, 1);
+  assert.deepEqual(await uploadDirectories(harness.destPath), []);
+});
+
+test('aborted upload removes its partial file and marks uploadId failed', async (t) => {
+  const progressManager = new ProgressManager({
+    initialCleanupMs: 1_000,
+    terminalCleanupMs: 1_000,
+  });
+  const harness = await createUploadHarness(t, { progressManager });
+  const uploadId = 'aborted-upload-id';
+
+  const { partialFileExisted } = await abortMultipartUpload(harness.baseUrl, harness.fileService, uploadId);
+  assert.equal(partialFileExisted, true, 'the test must disconnect after a partial file exists');
+
+  const settled = await waitFor(async () => {
+    const snapshot = progressManager.getSnapshot(uploadId);
+    return snapshot && snapshot.status === 'error' && (await uploadDirectories(harness.destPath)).length === 0;
+  });
+
+  assert.equal(settled, true, 'aborted upload did not settle and clean up before the deadline');
+  assert.equal(progressManager.getSnapshot(uploadId).status, 'error');
   assert.deepEqual(await uploadDirectories(harness.destPath), []);
 });
 
