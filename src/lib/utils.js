@@ -10,16 +10,6 @@ async function createDirectory(dirPath) {
   }
 }
 
-// Move a file from source to destination
-async function moveFile(srcPath, destPath) {
-  try {
-    await fs.rename(srcPath, destPath)
-  } catch (error) {
-    console.error(`Failed to move file from ${srcPath} to ${destPath}`, error)
-    throw error
-  }
-}
-
 // Remove a file
 async function removeFile(filePath) {
   try {
@@ -33,7 +23,7 @@ async function removeFile(filePath) {
 // Remove a directory (like `rmdir`)
 async function removeDir(dirPath) {
   try {
-    await fs.rm(dirPath, { recursive: true })
+    await fs.rm(dirPath, { recursive: true, force: true })
   } catch (error) {
     console.error(`Failed to remove directory: ${dirPath}`, error)
     throw error
@@ -42,7 +32,6 @@ async function removeDir(dirPath) {
 
 module.exports = {
   createDirectory,
-  moveFile,
   removeFile,
   removeDir,
 }

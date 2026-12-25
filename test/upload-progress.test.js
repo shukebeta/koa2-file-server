@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const Koa = require('koa');
 
 const createUploadMiddleware = require('../src/upload/progressAwareUploader');
+const FileService = require('../src/services/fileService');
 const { ProgressManager, createProgressRouter } = require('../src/routes/progressRoutes');
 
 function buildConfig(destPath) {
@@ -44,6 +45,27 @@ function createMockFileService(destPath, options = {}) {
         md5: `md5-${file.originalname}`,
         fileExt: path.extname(file.originalname),
       }));
+    },
+  };
+}
+
+function createRealUploadDb() {
+  let nextId = 1;
+  return {
+    sequelize: { literal: (expression) => ({ __literal: expression }) },
+    files: {
+      async findOne() {
+        return null;
+      },
+      async create(values) {
+        return {
+          ...values,
+          id: nextId++,
+          toJSON() {
+            return { ...this };
+          },
+        };
+      },
     },
   };
 }
@@ -185,6 +207,42 @@ test('Multer size rejection removes the created temp directory', async (t) => {
   assert.equal(body.errorCode, 9113);
   assert.equal(harness.fileService.destinations.length, 1);
   assert.deepEqual(await uploadDirectories(harness.destPath), []);
+});
+
+test('real FileService cleanup is idempotent through the upload middleware', async (t) => {
+  const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'koa-real-upload-cleanup-'));
+  const config = { ...buildConfig(destPath), imgServer: 'https://example.com' };
+  const app = new Koa();
+  app.context.db = createRealUploadDb();
+  app.use(createUploadMiddleware(config, {
+    fileService: new FileService(config),
+  }));
+  const server = app.listen(0);
+  await once(server, 'listening');
+
+  const warnings = [];
+  const errors = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => errors.push(args.join(' '));
+  let response;
+  let body;
+  try {
+    ({ response, body } = await postFiles(`http://127.0.0.1:${server.address().port}/api/upload`, [
+      { name: 'real.txt', contents: 'real service payload' },
+    ]));
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(destPath, { recursive: true, force: true });
+  }
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 0);
+  assert.equal(warnings.some((message) => /cleanup|remove directory/i.test(message)), false);
+  assert.equal(errors.some((message) => /cleanup|remove directory/i.test(message)), false);
 });
 
 test('uploadId sent as multipart field is tracked after Multer parsing', async (t) => {

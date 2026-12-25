@@ -351,7 +351,8 @@ class FileService {
 
   async prepareUploadCandidate(file, md5Hash, maxNarrowSideOverride, preferredExtension) {
     const fileExtension = this.resolveCandidateExtension(file, preferredExtension);
-    const candidatePath = path.join(file.destination, `${md5Hash}${fileExtension}`);
+    const candidateDirectory = await fs.mkdtemp(path.join(file.destination, '.candidate-'));
+    const candidatePath = path.join(candidateDirectory, `${md5Hash}${fileExtension}`);
 
     if (this.isImageFile(fileExtension)) {
       await this.processImageFile(file, candidatePath, fileExtension, maxNarrowSideOverride);
@@ -369,41 +370,6 @@ class FileService {
     await createDirectory(path.dirname(outputPath));
     await fs.rename(candidate.path, outputPath);
     return outputPath;
-  }
-
-  /**
-   * Processes a new file upload, handling storage and database creation.
-   * This compatibility wrapper publishes the prepared candidate only after
-   * the record has been created.
-   */
-  async processNewFile(file, md5Hash, db, maxNarrowSideOverride, options = {}) {
-    const candidate = await this.prepareUploadCandidate(
-      file,
-      md5Hash,
-      maxNarrowSideOverride,
-      options.fileExtension
-    );
-    const storagePath = options.storagePath || this.getHashDir();
-    const fileRecord = await this.createNewFileRecord(
-      storagePath,
-      md5Hash,
-      candidate.fileExtension,
-      file.originalname,
-      db,
-      options.transaction
-    );
-    await this.publishUploadCandidate(candidate, fileRecord);
-    return fileRecord;
-  }
-
-  async restoreExistingFile(file, existingFile, maxNarrowSideOverride) {
-    const candidate = await this.prepareUploadCandidate(
-      file,
-      existingFile.md5,
-      maxNarrowSideOverride,
-      existingFile.fileExt
-    );
-    await this.publishUploadCandidate(candidate, existingFile);
   }
 
   async recordUserUpload(fileRecord, rawUserId, db, transaction) {
