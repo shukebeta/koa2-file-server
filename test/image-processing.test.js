@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -34,9 +35,8 @@ async function writePng(filePath, width, height) {
 }
 
 // Builds a real FileService pointed at a tmp destPath, plus a multer-shaped
-// `file`. The destination mirrors what progressAwareUploader produces —
-// `destPath + '/tmp/uploadedFiles' + getHashDir()` — including the trailing
-// slash that cleanUploadDir()'s regex relies on.
+// `file`. The destination is a disposable per-file upload directory like the
+// one progressAwareUploader creates.
 async function setup(t, { name = 'tall.png', width = 100, height = 400, bytes } = {}) {
   const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'fs-dest-'));
   t.after(() => fs.rm(destPath, { recursive: true, force: true }));
@@ -131,6 +131,19 @@ test('processFiles returns the response shape demo.html reads (originalName, fil
   assert.match(record.url, /^https:\/\/example\.com\/320\//);
 });
 
+test('processFiles accepts an image whose filename is its MD5 hash', async (t) => {
+  const bytes = await sharp({
+    create: { width: 40, height: 40, channels: 3, background: { r: 42, g: 84, b: 126 } },
+  }).png().toBuffer();
+  const hash = crypto.createHash('md5').update(bytes).digest('hex');
+  const { file, service, db } = await setup(t, { name: `${hash}.png`, bytes });
+
+  const [record] = await service.processFiles([file], db);
+
+  assert.equal(record.md5, hash);
+  assert.equal(record.fileExt, '.png');
+});
+
 test('processFiles surfaces a HEIC processing failure and writes no renamed output', async (t) => {
   const bytes = Buffer.from('definitely not a real heic file', 'utf8');
   const { destPath, file, service, db } = await setup(t, {
@@ -140,9 +153,8 @@ test('processFiles surfaces a HEIC processing failure and writes no renamed outp
     bytes,
   });
 
-  // processNewFile rewrites the extension to .jpg before calling
-  // processImageFile; a failed HEIC decode must propagate rather than move the
-  // raw bytes onto the .jpg path.
+  // A failed HEIC decode must propagate rather than move the raw bytes onto the
+  // .jpg path.
   await assert.rejects(service.processFiles([file], db, '100'));
 
   // No .jpg may exist anywhere under destPath — the renamed output path was

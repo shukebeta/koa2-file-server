@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const Koa = require('koa');
 
 const createUploadMiddleware = require('../src/upload/progressAwareUploader');
+const FileService = require('../src/services/fileService');
 const { ProgressManager, createProgressRouter } = require('../src/routes/progressRoutes');
 
 function buildConfig(destPath) {
@@ -21,12 +22,21 @@ function buildConfig(destPath) {
   };
 }
 
-function createMockFileService() {
+function createMockFileService(destPath, options = {}) {
+  const destinations = [];
   return {
-    getHashDir() {
-      return '/00/00/';
+    destinations,
+    async createUploadDir() {
+      const uploadRoot = path.join(destPath, 'tmp', 'uploadedFiles');
+      await fs.mkdir(uploadRoot, { recursive: true });
+      const directory = await fs.mkdtemp(path.join(uploadRoot, 'upload-'));
+      destinations.push(directory);
+      return directory;
     },
     async processFiles(files) {
+      if (options.failProcessing) {
+        throw new Error('image processing failed');
+      }
       return files.map((file) => ({
         url: `https://example.com/${file.originalname}`,
         originalName: file.originalname,
@@ -35,6 +45,27 @@ function createMockFileService() {
         md5: `md5-${file.originalname}`,
         fileExt: path.extname(file.originalname),
       }));
+    },
+  };
+}
+
+function createRealUploadDb() {
+  let nextId = 1;
+  return {
+    sequelize: { literal: (expression) => ({ __literal: expression }) },
+    files: {
+      async findOne() {
+        return null;
+      },
+      async create(values) {
+        return {
+          ...values,
+          id: nextId++,
+          toJSON() {
+            return { ...this };
+          },
+        };
+      },
     },
   };
 }
@@ -48,8 +79,10 @@ async function createUploadHarness(t, options = {}) {
   const app = new Koa();
   app.context.db = {};
   app.context.progressManager = progressManager;
-  app.use(createUploadMiddleware(buildConfig(destPath), {
-    fileService: createMockFileService(),
+  const config = { ...buildConfig(destPath), ...(options.config || {}) };
+  const fileService = createMockFileService(destPath, options);
+  app.use(createUploadMiddleware(config, {
+    fileService,
     progressManager,
   }));
 
@@ -63,8 +96,22 @@ async function createUploadHarness(t, options = {}) {
 
   return {
     progressManager,
+    destPath,
+    fileService,
     baseUrl: `http://127.0.0.1:${server.address().port}`,
   };
+}
+
+async function uploadDirectories(destPath) {
+  const root = path.join(destPath, 'tmp', 'uploadedFiles');
+  try {
+    return (await fs.readdir(root)).sort();
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
 }
 
 async function postFiles(url, files, fields = {}) {
@@ -121,6 +168,81 @@ test('multi upload still succeeds without progress tracking', async (t) => {
   assert.equal(body.errorCode, 0);
   assert.equal(body.data.length, 2);
   assert.deepEqual(body.data.map((item) => item.originalName), ['first.txt', 'second.txt']);
+});
+
+test('successful multi upload gets one temp directory per file and removes all of them', async (t) => {
+  const harness = await createUploadHarness(t);
+  const { response, body } = await postFiles(`${harness.baseUrl}/api/uploadMulti`, [
+    { name: 'first.txt', contents: 'alpha' },
+    { name: 'second.txt', contents: 'beta' },
+  ]);
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 0);
+  assert.equal(harness.fileService.destinations.length, 2);
+  assert.equal(new Set(harness.fileService.destinations).size, 2);
+  assert.deepEqual(await uploadDirectories(harness.destPath), []);
+});
+
+test('processing failure removes every temp directory from a multi upload and maps to 9115', async (t) => {
+  const harness = await createUploadHarness(t, { failProcessing: true });
+  const { response, body } = await postFiles(`${harness.baseUrl}/api/uploadMulti`, [
+    { name: 'first.txt', contents: 'alpha' },
+    { name: 'second.txt', contents: 'beta' },
+  ]);
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 9115);
+  assert.equal(harness.fileService.destinations.length, 2);
+  assert.deepEqual(await uploadDirectories(harness.destPath), []);
+});
+
+test('Multer size rejection removes the created temp directory', async (t) => {
+  const harness = await createUploadHarness(t, { config: { allowedSize: 1 } });
+  const { response, body } = await postFiles(`${harness.baseUrl}/api/upload`, [
+    { name: 'too-large.txt', contents: 'x'.repeat(2 * 1024) },
+  ]);
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 9113);
+  assert.equal(harness.fileService.destinations.length, 1);
+  assert.deepEqual(await uploadDirectories(harness.destPath), []);
+});
+
+test('real FileService cleanup is idempotent through the upload middleware', async (t) => {
+  const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'koa-real-upload-cleanup-'));
+  const config = { ...buildConfig(destPath), imgServer: 'https://example.com' };
+  const app = new Koa();
+  app.context.db = createRealUploadDb();
+  app.use(createUploadMiddleware(config, {
+    fileService: new FileService(config),
+  }));
+  const server = app.listen(0);
+  await once(server, 'listening');
+
+  const warnings = [];
+  const errors = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => errors.push(args.join(' '));
+  let response;
+  let body;
+  try {
+    ({ response, body } = await postFiles(`http://127.0.0.1:${server.address().port}/api/upload`, [
+      { name: 'real.txt', contents: 'real service payload' },
+    ]));
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(destPath, { recursive: true, force: true });
+  }
+
+  assert.equal(response.status, 200);
+  assert.equal(body.errorCode, 0);
+  assert.equal(warnings.some((message) => /cleanup|remove directory/i.test(message)), false);
+  assert.equal(errors.some((message) => /cleanup|remove directory/i.test(message)), false);
 });
 
 test('uploadId sent as multipart field is tracked after Multer parsing', async (t) => {

@@ -31,8 +31,8 @@ function dedupDb(existing) {
 
 // Builds a real FileService plus a multer-shaped file backed by real bytes on
 // disk (calculateFileHash reads file.path) sitting in a real temp upload dir
-// (cleanUploadDir removes file.destination and its numeric parent), so the temp
-// cleanup assertion exercises the real filesystem rather than a mock.
+// (cleanUploadDir removes only file.destination), so the temp cleanup assertion
+// exercises the real filesystem rather than a mock.
 async function setup(t) {
   const destPath = await fs.mkdtemp(path.join(os.tmpdir(), 'fs-dedup-'));
   t.after(() => fs.rm(destPath, { recursive: true, force: true }));
@@ -90,11 +90,16 @@ function existingRecord() {
 test('dedup: a duplicate MD5 bumps RefCount and creates no new row', async (t) => {
   const { file, service } = await setup(t);
   const { db, calls } = dedupDb(existingRecord());
+  let imageProcessingCalls = 0;
+  service.processImageFile = async () => {
+    imageProcessingCalls += 1;
+  };
 
   await service.processFiles([file], db);
 
   // New-file branch must NOT run.
   assert.equal(calls.create.length, 0, 'create must not be called on the dedup path');
+  assert.equal(imageProcessingCalls, 0, 'ordinary duplicates must not be processed as images');
 
   // updateExistingFile must issue exactly one RefCount + 1 update scoped to the id.
   assert.equal(calls.update.length, 1, 'update must be called exactly once');
@@ -127,7 +132,7 @@ test('dedup: cleans the temp upload dir', async (t) => {
 
   await service.processFiles([file], db);
 
-  // cleanUploadDir removes file.destination (and its numeric parent); the temp
-  // upload must be gone on the dedup path just as on the new-file path.
+  // cleanUploadDir removes file.destination; the temp upload must be gone on
+  // the dedup path just as on the new-file path.
   await assert.rejects(fs.stat(destination), /ENOENT/);
 });

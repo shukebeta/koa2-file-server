@@ -2,20 +2,27 @@ const multer = require('@koa/multer');
 const path = require('path');
 const { SuccessResult, ErrorResult } = require('../api/ApiResult');
 const DefaultFileService = require('../services/fileService');
-const { createDirectory: defaultCreateDirectory } = require('../lib/utils');
+const { removeDir: defaultRemoveDir } = require('../lib/utils');
 const { NAME_IDENTIFIER_CLAIM } = require('../lib/userIdentity');
 
 function createUploadMiddleware(config = {}, deps = {}) {
   const fileService = deps.fileService || new (deps.FileService || DefaultFileService)(config);
   const progressManager = deps.progressManager;
-  const createDirectory = deps.createDirectory || defaultCreateDirectory;
+  const createUploadDir = deps.createUploadDir || (() => fileService.createUploadDir());
+  const removeDir = deps.removeDir || defaultRemoveDir;
   const multerFactory = deps.multer || multer;
+  const requestUploadDirs = new WeakMap();
 
   const storage = multerFactory.diskStorage({
     destination: async (req, file, callback) => {
-      const savePath = config.destPath + '/tmp/uploadedFiles' + fileService.getHashDir();
       try {
-        await createDirectory(savePath);
+        let uploadDirs = requestUploadDirs.get(req);
+        if (!uploadDirs) {
+          uploadDirs = [];
+          requestUploadDirs.set(req, uploadDirs);
+        }
+        const savePath = await createUploadDir();
+        uploadDirs.push(savePath);
         callback(null, savePath);
       } catch (error) {
         callback(error);
@@ -51,6 +58,8 @@ function createUploadMiddleware(config = {}, deps = {}) {
     const queryUploadId = normalizeUploadId(ctx.query.uploadId);
     const contentLength = parseContentLength(ctx.headers['content-length']);
     const activeProgressManager = progressManager || ctx.app.context.progressManager;
+    const createdUploadDirs = [];
+    requestUploadDirs.set(ctx.req, createdUploadDirs);
 
     if (activeProgressManager && queryUploadId) {
       activeProgressManager.startUpload(queryUploadId, { fileSize: contentLength });
@@ -118,6 +127,15 @@ function createUploadMiddleware(config = {}, deps = {}) {
       } else {
         ctx.body = ErrorResult(9115, err.message || 'Unknown upload error');
       }
+    } finally {
+      requestUploadDirs.delete(ctx.req);
+      await Promise.all(createdUploadDirs.map(async (uploadDir) => {
+        try {
+          await removeDir(uploadDir);
+        } catch (cleanupError) {
+          console.warn('Upload temp directory cleanup failed:', cleanupError);
+        }
+      }));
     }
   };
 }

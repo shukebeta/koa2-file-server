@@ -3,8 +3,15 @@ const md5File = require('md5-file');
 const sharp = require('sharp');
 const heicConvert = require('heic-convert');
 const fs = require('fs').promises;
-const { createDirectory, moveFile, removeDir } = require('../lib/utils');
+const { Transaction } = require('sequelize');
+const { createDirectory, removeDir } = require('../lib/utils');
 const { normalizeUserId } = require('../lib/userIdentity');
+
+const UPLOAD_TRANSACTION_OPTIONS = {
+  isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED
+};
+const MAX_UPLOAD_ATTEMPTS = 5;
+const CANDIDATE_REQUIRED = 'UPLOAD_CANDIDATE_REQUIRED';
 
 /**
  * Service for handling file processing and database operations related to file uploads.
@@ -40,8 +47,11 @@ class FileService {
     return options;
   }
 
-  async runInTransaction(db, callback) {
+  async runInTransaction(db, callback, options = null) {
     if (db && db.sequelize && typeof db.sequelize.transaction === 'function') {
+      if (options) {
+        return db.sequelize.transaction(options, callback);
+      }
       return db.sequelize.transaction(callback);
     }
     return callback(null);
@@ -61,13 +71,22 @@ class FileService {
   }
 
   /**
+   * Creates a unique directory for one uploaded file.
+   * @returns {Promise<string>} The per-file temporary upload directory.
+   */
+  async createUploadDir() {
+    const uploadRoot = path.join(this.config.destPath, 'tmp', 'uploadedFiles');
+    await createDirectory(uploadRoot);
+    return fs.mkdtemp(path.join(uploadRoot, 'upload-'));
+  }
+
+  /**
    * Cleans up temporary upload directories.
    * @param {Object} file - The file object containing destination path.
    */
   async cleanUploadDir(file) {
     try {
       await removeDir(file.destination);
-      await removeDir(file.destination.replace(/\d+\/$/, ''));
     } catch (error) {
       throw new Error(`Failed to clean upload directory: ${error.message}`);
     }
@@ -322,66 +341,35 @@ class FileService {
     }, this.transactionOptions({}, transaction));
   }
 
-  /**
-   * Processes a new file upload, handling storage and database creation.
-   * @param {Object} file - File object from multer.
-   * @param {string} md5Hash - MD5 hash of the file.
-   * @param {Object} db - Database context.
-   * @param {number} [maxNarrowSideOverride] - Optional override for max narrow side dimension.
-   * @param {Object} [options] - Optional transaction and storage callback options.
-   * @returns {Promise<Object>} Created file record.
-   */
-  async processNewFile(file, md5Hash, db, maxNarrowSideOverride, options = {}) {
-    const storagePath = options.storagePath || this.getHashDir();
-    let fileExtension = path.extname(file.filename || file.originalname);
-    const destinationDir = path.join(this.config.destPath, storagePath);
-
-    await createDirectory(destinationDir);
-    let fullOutputPath;
-
-    if (this.isImageFile(fileExtension)) {
-      // For images, determine final extension first (HEIC -> JPG conversion)
-      if (fileExtension.toLowerCase() === '.heic') {
-        fileExtension = '.jpg';
-      }
-
-      const fileName = `${md5Hash}${fileExtension}`;
-      fullOutputPath = path.join(destinationDir, fileName);
-
-      // Process image files (rotation, format conversion, and resizing)
-      if (options.onStoredPath) {
-        options.onStoredPath(fullOutputPath);
-      }
-      await this.processImageFile(file, fullOutputPath, fileExtension, maxNarrowSideOverride);
-    } else {
-      // Handle non-image files
-      const fileName = `${md5Hash}${fileExtension}`;
-      fullOutputPath = path.join(destinationDir, fileName);
-      if (options.onStoredPath) {
-        options.onStoredPath(fullOutputPath);
-      }
-      await moveFile(file.path, fullOutputPath);
+  resolveCandidateExtension(file, preferredExtension) {
+    let fileExtension = preferredExtension || path.extname(file.filename || file.originalname);
+    if (!preferredExtension && fileExtension.toLowerCase() === '.heic') {
+      fileExtension = '.jpg';
     }
-
-    return await this.createNewFileRecord(
-      storagePath,
-      md5Hash,
-      fileExtension,
-      file.originalname,
-      db,
-      options.transaction
-    );
+    return fileExtension;
   }
 
-  async restoreExistingFile(file, existingFile, maxNarrowSideOverride) {
-    const outputPath = this.getStoredFilePath(existingFile);
-    await createDirectory(path.dirname(outputPath));
+  async prepareUploadCandidate(file, md5Hash, maxNarrowSideOverride, preferredExtension) {
+    const fileExtension = this.resolveCandidateExtension(file, preferredExtension);
+    const candidateDirectory = await fs.mkdtemp(path.join(file.destination, '.candidate-'));
+    const candidatePath = path.join(candidateDirectory, `${md5Hash}${fileExtension}`);
 
-    if (this.isImageFile(existingFile.fileExt)) {
-      await this.processImageFile(file, outputPath, existingFile.fileExt, maxNarrowSideOverride);
+    if (this.isImageFile(fileExtension)) {
+      await this.processImageFile(file, candidatePath, fileExtension, maxNarrowSideOverride);
     } else {
-      await moveFile(file.path, outputPath);
+      // Keep the original upload in place. A later retry may need to render the
+      // candidate using a different extension discovered under the row lock.
+      await fs.copyFile(file.path, candidatePath);
     }
+
+    return { path: candidatePath, fileExtension };
+  }
+
+  async publishUploadCandidate(candidate, fileRecord) {
+    const outputPath = this.getStoredFilePath(fileRecord);
+    await createDirectory(path.dirname(outputPath));
+    await fs.rename(candidate.path, outputPath);
+    return outputPath;
   }
 
   async recordUserUpload(fileRecord, rawUserId, db, transaction) {
@@ -435,109 +423,143 @@ class FileService {
       return null;
     }
 
-    const md5Hash = this.calculateFileHash(file.path);
-    let attempt = 0;
-    const abandonedStoredPaths = new Set();
+    let candidate = null;
+    try {
+      const md5Hash = this.calculateFileHash(file.path);
+      const hintedFile = await this.findExistingFile(md5Hash, db);
 
-    while (true) {
-      let newlyStoredPath = null;
-      let transactionSucceeded = false;
-      try {
-        const fileRecord = await this.runInTransaction(db, async (transaction) => {
-          const lookupOptions = {
-            where: { md5: md5Hash },
-            ...this.lockOptions(transaction)
-          };
-          let existingFile = await db.files.findOne(lookupOptions);
+      if (!hintedFile || !(await this.storedFileExists(hintedFile))) {
+        candidate = await this.prepareUploadCandidate(
+          file,
+          md5Hash,
+          maxNarrowSideOverride,
+          hintedFile && hintedFile.fileExt
+        );
+      }
 
-          if (existingFile) {
-            if (!(await this.storedFileExists(existingFile))) {
-              await this.restoreExistingFile(file, existingFile, maxNarrowSideOverride);
+      for (let attempt = 0; attempt < MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+        let publishedPath = null;
+        try {
+          const fileRecord = await this.runInTransaction(db, async (transaction) => {
+            // This lookup intentionally has no lock: locking a missing md5
+            // would recreate the InnoDB gap-lock deadlock this path avoids.
+            const visibleFile = await this.findExistingFile(md5Hash, db, {
+              transaction
+            });
+            let existingFile = visibleFile;
+
+            // A row observed by the plain lookup must be locked before its
+            // stored file and counters are inspected. If release deleted it
+            // while we waited, retry outside the transaction with a candidate.
+            if (visibleFile) {
+              existingFile = await this.findExistingFile(
+                md5Hash,
+                db,
+                this.lockOptions(transaction)
+              );
+              if (!existingFile) {
+                throw this.candidateRequiredError();
+              }
             }
-            await this.updateExistingFile(existingFile, file, db, transaction);
-            await this.recordUserUpload(existingFile, rawUserId, db, transaction);
-            return existingFile;
+
+            if (existingFile) {
+              const hasStoredFile = await this.storedFileExists(existingFile);
+              if (!hasStoredFile) {
+                this.requireCandidate(candidate, existingFile.fileExt);
+                await this.updateExistingFile(existingFile, file, db, transaction);
+                await this.recordUserUpload(existingFile, rawUserId, db, transaction);
+                publishedPath = await this.publishUploadCandidate(candidate, existingFile);
+                candidate = null;
+              } else {
+                await this.updateExistingFile(existingFile, file, db, transaction);
+                await this.recordUserUpload(existingFile, rawUserId, db, transaction);
+              }
+              return existingFile;
+            }
+
+            this.requireCandidate(candidate);
+            const newFile = await this.createNewFileRecord(
+              this.getHashDir(),
+              md5Hash,
+              candidate.fileExtension,
+              file.originalname,
+              db,
+              transaction
+            );
+            await this.recordUserUpload(newFile, rawUserId, db, transaction);
+            // Publish last. If COMMIT fails after this point, leave the file
+            // in place because the database outcome is unknowable.
+            publishedPath = await this.publishUploadCandidate(candidate, newFile);
+            candidate = null;
+            return newFile;
+          }, UPLOAD_TRANSACTION_OPTIONS);
+
+          const fileData = typeof fileRecord.toJSON === 'function'
+            ? fileRecord.toJSON()
+            : { ...fileRecord };
+          fileData.url = `${this.config.imgServer}/${this.thumbnailSize}${fileData.path}${fileData.md5}${fileData.fileExt}`;
+          // Surface the multer file's original name and byte size so clients
+          // (e.g. demo.html's displayResults) can show them. The model stores the
+          // name as fileName and persists no size; these client-facing aliases
+          // are populated from the upload, not the DB.
+          fileData.originalName = file.originalname;
+          fileData.fileSize = file.size;
+
+          return fileData;
+        } catch (error) {
+          // A published candidate means the transaction's commit outcome may
+          // be unknown. Never retry or remove that final path in this case.
+          if (publishedPath) {
+            throw error;
           }
 
-          const newFile = await this.processNewFile(file, md5Hash, db, maxNarrowSideOverride, {
-            transaction,
-            onStoredPath: (storedPath) => {
-              newlyStoredPath = storedPath;
+          if (error && error.code === CANDIDATE_REQUIRED) {
+            if (candidate && error.fileExtension && candidate.fileExtension !== error.fileExtension) {
+              try {
+                await this.removeStoredFile(candidate.path);
+              } catch (cleanupError) {
+                console.warn('Failed to replace an upload candidate:', cleanupError);
+              }
+              candidate = null;
             }
-          });
-          await this.recordUserUpload(newFile, rawUserId, db, transaction);
-          return newFile;
-        });
-        transactionSucceeded = true;
-
-        await this.cleanUploadDir(file);
-
-        const finalStoredPath = this.getStoredFilePath(fileRecord);
-        for (const abandonedPath of abandonedStoredPaths) {
-          if (abandonedPath === finalStoredPath) {
+            if (!candidate) {
+              candidate = await this.prepareUploadCandidate(
+                file,
+                md5Hash,
+                maxNarrowSideOverride,
+                error.fileExtension
+              );
+            }
             continue;
           }
-          try {
-            await this.removeStoredFile(abandonedPath);
-          } catch (cleanupError) {
-            console.warn('Failed to cleanup an abandoned race file:', cleanupError);
+
+          if (this.isFirstUploadRaceError(error) && attempt + 1 < MAX_UPLOAD_ATTEMPTS) {
+            continue;
           }
+          throw error;
         }
-        abandonedStoredPaths.clear();
-
-        // Add URL to the response
-        const fileData = typeof fileRecord.toJSON === 'function'
-          ? fileRecord.toJSON()
-          : { ...fileRecord };
-        fileData.url = `${this.config.imgServer}/${this.thumbnailSize}${fileData.path}${fileData.md5}${fileData.fileExt}`;
-        // Surface the multer file's original name and byte size so clients
-        // (e.g. demo.html's displayResults) can show them. The model stores the
-        // name as `fileName` and persists no size; these client-facing aliases
-        // are populated from the upload, not the DB.
-        fileData.originalName = file.originalname;
-        fileData.fileSize = file.size;
-
-        return fileData;
-      } catch (error) {
-        const isRaceError = this.isFirstUploadRaceError(error);
-        if (!transactionSucceeded && newlyStoredPath) {
-          let winner = null;
-          if (isRaceError) {
-            try {
-              winner = await this.findExistingFile(md5Hash, db);
-            } catch (lookupError) {
-              console.warn('Failed to inspect the winning duplicate file:', lookupError);
-            }
-          }
-
-          const winnerPath = winner && this.getStoredFilePath(winner);
-          if (!isRaceError || (winnerPath && winnerPath !== newlyStoredPath)) {
-            try {
-              await this.removeStoredFile(newlyStoredPath);
-            } catch (cleanupError) {
-              console.warn('Failed to cleanup a newly stored file:', cleanupError);
-            }
-          } else if (!winnerPath) {
-            // The surviving transaction may not have committed yet. Defer
-            // cleanup until the retry identifies the winner, so a colliding
-            // random directory can never make the loser delete its file.
-            abandonedStoredPaths.add(newlyStoredPath);
-          }
-        }
-
-        if (isRaceError && attempt === 0) {
-          attempt += 1;
-          continue;
-        }
-
-        // Ensure cleanup happens even if processing fails.
-        try {
-          await this.cleanUploadDir(file);
-        } catch (cleanupError) {
-          console.warn('Failed to cleanup after processing error:', cleanupError);
-        }
-        throw error;
       }
+
+      throw new Error(`Upload retry limit exceeded for ${file.originalname}`);
+    } finally {
+      try {
+        await this.cleanUploadDir(file);
+      } catch (cleanupError) {
+        console.warn('Failed to cleanup after upload:', cleanupError);
+      }
+    }
+  }
+
+  candidateRequiredError(fileExtension) {
+    const error = new Error('An upload candidate is required');
+    error.code = CANDIDATE_REQUIRED;
+    error.fileExtension = fileExtension;
+    return error;
+  }
+
+  requireCandidate(candidate, fileExtension) {
+    if (!candidate || (fileExtension && candidate.fileExtension !== fileExtension)) {
+      throw this.candidateRequiredError(fileExtension);
     }
   }
 
