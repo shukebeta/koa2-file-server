@@ -13,12 +13,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$SEED" "$BIN_DIR"
+mkdir -p "$SEED/scripts" "$BIN_DIR"
 git init -q -b master "$SEED"
 git -C "$SEED" config user.email test@example.invalid
 git -C "$SEED" config user.name 'Deploy test'
 cat > "$SEED/.gitignore" <<'EOF'
 .env
+.deployment-environment
 EOF
 cat > "$SEED/docker-compose.yml" <<'EOF'
 services:
@@ -39,7 +40,13 @@ HAPPYNOTES_API_BASE_URL=https://staging.example.invalid
 DB_PASSWORD=sample-db-password
 IMG_SERVER=sample-img-server
 EOF
+cp "$SEED/.env.staging" "$SEED/.env.production"
 printf 'fixture\n' > "$SEED/README.md"
+cat > "$SEED/scripts/install-nginx-vhost.sh" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+EOF
+chmod +x "$SEED/scripts/install-nginx-vhost.sh"
 git -C "$SEED" add .
 git -C "$SEED" commit -q -m fixture
 git clone -q --bare "$SEED" "$BARE_REPO"
@@ -54,11 +61,21 @@ printf '%s\n' "$*" >> "$DOCKER_LOG"
 
 if [[ "$1" == compose ]]; then
   case "$2" in
-    config|build|down|up)
+    config|build)
+      exit 0
+      ;;
+    down)
+      rm -f -- "$DOCKER_STATE_FILE"
+      exit 0
+      ;;
+    up)
+      : > "$DOCKER_STATE_FILE"
       exit 0
       ;;
     ps)
-      printf 'container-id\n'
+      if [[ -e "$DOCKER_STATE_FILE" || "${PREEXISTING_CONTAINER:-0}" == 1 ]]; then
+        printf 'container-id\n'
+      fi
       exit 0
       ;;
   esac
@@ -88,6 +105,8 @@ clone_case() {
 
 run_remote() {
   local case_dir=$1
+  local environment=${2:-staging}
+  local preexisting_container=${3:-0}
   local remote_script="$case_dir/deploy-remote.sh"
   local expected_sha=${EXPECTED_SHA_OVERRIDE:-$(git -C "$case_dir/home/koa2-file-server" rev-parse HEAD)}
   cp "$REMOTE_SOURCE" "$remote_script"
@@ -100,13 +119,17 @@ run_remote() {
     JWT_SECRET='dummy-jwt' \
     IMG_SERVER='https:\/\/img.example.invalid' \
     DOCKER_LOG="$case_dir/docker.log" \
+    DOCKER_STATE_FILE="$case_dir/docker.state" \
+    PREEXISTING_CONTAINER="$preexisting_container" \
     MISSING_KEY="${MISSING_KEY:-}" \
-    bash "$remote_script" staging "$expected_sha"
+    bash "$remote_script" "$environment" "$expected_sha"
 }
 
 expect_failure() {
   local case_dir=$1
-  if run_remote "$case_dir"; then
+  local environment=${2:-staging}
+  local preexisting_container=${3:-0}
+  if run_remote "$case_dir" "$environment" "$preexisting_container"; then
     printf 'expected remote deploy failure for %s\n' "$case_dir" >&2
     exit 1
   fi
@@ -178,6 +201,7 @@ sed -i 's#      - /data/files:/data/files#      - /home/ubuntu/data/files:/data/
 cp "$success_case/home/koa2-file-server/.env.staging" "$success_case/home/koa2-file-server/.env"
 run_remote "$success_case"
 [[ -z "$(git -C "$success_case/home/koa2-file-server" status --porcelain --untracked-files=all)" ]]
+grep -Fqx 'staging' "$success_case/home/koa2-file-server/.deployment-environment"
 grep -Fqx "DB_PASSWORD='dummy\\path\$word'" "$success_case/home/koa2-file-server/.env"
 grep -Fqx "IMG_SERVER='https://img.example.invalid'" "$success_case/home/koa2-file-server/.env"
 grep -Fxq 'compose down' "$success_case/docker.log"
@@ -205,5 +229,54 @@ assert_no_restart "$sha_mismatch_case"
 
 expect_render_rejection trailing-backslash 'trailing\'
 expect_render_rejection slash-before-quote "slash\\'quote"
+MYSQL_PASSWORD_VALUE='dummy\path$word'
+
+marked_production_case=$(clone_case marked-production)
+printf 'production\n' > "$marked_production_case/home/koa2-file-server/.deployment-environment"
+cp "$marked_production_case/home/koa2-file-server/.env.staging" "$marked_production_case/home/koa2-file-server/.env"
+cp "$marked_production_case/home/koa2-file-server/.env" "$marked_production_case/before.env"
+marked_head=$(git -C "$marked_production_case/home/koa2-file-server" rev-parse HEAD)
+marked_advance_repo="$TMP_DIR/marked-advance"
+git clone -q "$BARE_REPO" "$marked_advance_repo"
+printf 'marker guard advance\n' >> "$marked_advance_repo/README.md"
+git -C "$marked_advance_repo" add README.md
+git -C "$marked_advance_repo" commit -q -m 'advance for marker guard'
+git -C "$marked_advance_repo" push -q origin master
+EXPECTED_SHA_OVERRIDE=$(git -C "$marked_advance_repo" rev-parse HEAD)
+if marked_output=$(run_remote "$marked_production_case" staging 2>&1); then
+  printf 'expected marked production checkout to reject staging\n' >&2
+  exit 1
+fi
+grep -Fq 'production' <<<"$marked_output"
+grep -Fq 'staging' <<<"$marked_output"
+[[ "$(git -C "$marked_production_case/home/koa2-file-server" rev-parse HEAD)" == "$marked_head" ]]
+cmp -s "$marked_production_case/before.env" "$marked_production_case/home/koa2-file-server/.env"
+grep -Fqx 'production' "$marked_production_case/home/koa2-file-server/.deployment-environment"
+assert_no_restart "$marked_production_case"
+EXPECTED_SHA_OVERRIDE=''
+
+staging_marker_case=$(clone_case staging-marker)
+printf 'staging\n' > "$staging_marker_case/home/koa2-file-server/.deployment-environment"
+if staging_marker_output=$(run_remote "$staging_marker_case" production 2>&1); then
+  printf 'expected marked staging checkout to reject production\n' >&2
+  exit 1
+fi
+grep -Fq 'staging' <<<"$staging_marker_output"
+grep -Fq 'production' <<<"$staging_marker_output"
+assert_no_restart "$staging_marker_case"
+
+unmarked_running_case=$(clone_case unmarked-running)
+if unmarked_staging_output=$(run_remote "$unmarked_running_case" staging 1 2>&1); then
+  printf 'expected unmarked running checkout to reject staging\n' >&2
+  exit 1
+fi
+grep -Fq 'production' <<<"$unmarked_staging_output"
+grep -Fq 'staging' <<<"$unmarked_staging_output"
+[[ ! -e "$unmarked_running_case/home/koa2-file-server/.deployment-environment" ]]
+assert_no_restart "$unmarked_running_case"
+run_remote "$unmarked_running_case" production 1
+grep -Fqx 'production' "$unmarked_running_case/home/koa2-file-server/.deployment-environment"
+[[ -z "$(git -C "$unmarked_running_case/home/koa2-file-server" status --porcelain --untracked-files=all)" ]]
+run_remote "$unmarked_running_case" production 1
 
 printf 'remote deploy state-machine tests passed\n'

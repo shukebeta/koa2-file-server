@@ -16,6 +16,7 @@ fi
 REMOTE_SCRIPT_PATH=$0
 REMOTE_PROJECT_DIR="${REMOTE_PROJECT_DIR:-${HOME}/koa2-file-server}"
 REPO_URL="${REPO_URL:-git@github.com:shukebeta/koa2-file-server.git}"
+DEPLOYMENT_MARKER='.deployment-environment'
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/koa2-deploy.XXXXXX")
 
 cleanup() {
@@ -168,6 +169,32 @@ verify_container_env_keys() {
 
 require_remote_env
 
+guard_deployment_environment() {
+  local marked_environment
+  local running_container_id
+
+  if [[ -e "$DEPLOYMENT_MARKER" ]]; then
+    [[ -f "$DEPLOYMENT_MARKER" ]] || die "deployment environment marker is not a regular file"
+    marked_environment=$(<"$DEPLOYMENT_MARKER")
+    case "$marked_environment" in
+      staging|production) ;;
+      *) die "deployment environment marker has unsupported value: $marked_environment" ;;
+    esac
+    [[ "$marked_environment" == "$ENV_NAME" ]] \
+      || die "checkout is marked $marked_environment but requested $ENV_NAME deployment"
+    return
+  fi
+
+  running_container_id=$(docker compose ps -q file-server)
+  if [[ -n "$running_container_id" && "$ENV_NAME" != production ]]; then
+    die "checkout has a running production container but no environment marker; refusing $ENV_NAME deployment"
+  fi
+}
+
+record_deployment_environment() {
+  printf '%s\n' "$ENV_NAME" > "$DEPLOYMENT_MARKER"
+}
+
 if [[ ! -d "$REMOTE_PROJECT_DIR/.git" ]]; then
   if [[ -e "$REMOTE_PROJECT_DIR" ]]; then
     die "deployment path exists but is not a git checkout: $REMOTE_PROJECT_DIR"
@@ -176,6 +203,7 @@ if [[ ! -d "$REMOTE_PROJECT_DIR/.git" ]]; then
 fi
 
 cd "$REMOTE_PROJECT_DIR"
+guard_deployment_environment
 migrate_legacy_compose_edit
 
 default_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'origin/master')
@@ -215,4 +243,6 @@ if [[ "$ENV_NAME" == production ]]; then
   "$REMOTE_PROJECT_DIR/scripts/install-nginx-vhost.sh" "$VHOST_SOURCE" "$VHOST_TARGET"
 fi
 
+record_deployment_environment
+assert_clean_checkout
 log "deployment completed on $(hostname)"
