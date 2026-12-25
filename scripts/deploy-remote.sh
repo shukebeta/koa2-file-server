@@ -167,8 +167,6 @@ verify_container_env_keys() {
   fi
 }
 
-require_remote_env
-
 guard_deployment_environment() {
   local marked_environment
   local running_container_id
@@ -187,13 +185,15 @@ guard_deployment_environment() {
 
   running_container_id=$(docker compose ps -q file-server)
   if [[ -n "$running_container_id" && "$ENV_NAME" != production ]]; then
-    die "checkout has a running production container but no environment marker; refusing $ENV_NAME deployment"
+    die "checkout has a running container but no environment marker (assumed production); refusing $ENV_NAME deployment"
   fi
 }
 
 record_deployment_environment() {
   printf '%s\n' "$ENV_NAME" > "$DEPLOYMENT_MARKER"
 }
+
+require_remote_env
 
 if [[ ! -d "$REMOTE_PROJECT_DIR/.git" ]]; then
   if [[ -e "$REMOTE_PROJECT_DIR" ]]; then

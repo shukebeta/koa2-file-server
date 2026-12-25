@@ -238,6 +238,8 @@ cp "$marked_production_case/home/koa2-file-server/.env" "$marked_production_case
 marked_head=$(git -C "$marked_production_case/home/koa2-file-server" rev-parse HEAD)
 marked_advance_repo="$TMP_DIR/marked-advance"
 git clone -q "$BARE_REPO" "$marked_advance_repo"
+git -C "$marked_advance_repo" config user.email test@example.invalid
+git -C "$marked_advance_repo" config user.name 'Deploy test'
 printf 'marker guard advance\n' >> "$marked_advance_repo/README.md"
 git -C "$marked_advance_repo" add README.md
 git -C "$marked_advance_repo" commit -q -m 'advance for marker guard'
