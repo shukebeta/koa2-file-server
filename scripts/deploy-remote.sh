@@ -14,9 +14,15 @@ if [[ ! "$EXPECTED_MASTER_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
 fi
 
 REMOTE_SCRIPT_PATH=$0
-REMOTE_PROJECT_DIR="${REMOTE_PROJECT_DIR:-${HOME}/koa2-file-server}"
+case "$ENV_NAME" in
+  staging) DEFAULT_PROJECT_DIR="${HOME}/koa2-file-server-staging" ;;
+  production) DEFAULT_PROJECT_DIR="${HOME}/koa2-file-server" ;;
+esac
+REMOTE_PROJECT_DIR="${REMOTE_PROJECT_DIR:-$DEFAULT_PROJECT_DIR}"
 REPO_URL="${REPO_URL:-git@github.com:shukebeta/koa2-file-server.git}"
 DEPLOYMENT_MARKER='.deployment-environment'
+SECRET_KEYS=(MYSQL_PASSWORD JWT_SECRET IMG_SERVER)
+ENV_SECRET_FILE="${ENV_SECRET_FILE:-${HOME}/.koa2-deploy/${ENV_NAME}.env}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/koa2-deploy.XXXXXX")
 
 cleanup() {
@@ -36,9 +42,58 @@ die() {
 
 require_remote_env() {
   local variable
-  for variable in MYSQL_PASSWORD JWT_SECRET IMG_SERVER; do
+  local source_description='the remote login environment'
+  if [[ "$ENV_NAME" == staging ]]; then
+    source_description="the secret file $ENV_SECRET_FILE"
+  fi
+  for variable in "${SECRET_KEYS[@]}"; do
     if [[ -z "${!variable:-}" ]]; then
-      die "$variable must be set in the remote login environment"
+      die "$variable must be set in $source_description"
+    fi
+  done
+}
+
+load_staging_secrets() {
+  local key
+  local line
+  local value
+
+  # The host's login environment exports the production values. Drop them
+  # before reading the staging file so a key the file omits cannot silently
+  # fall back to a production value.
+  unset MYSQL_PASSWORD JWT_SECRET IMG_SERVER
+
+  if [[ ! -f "$ENV_SECRET_FILE" ]]; then
+    die "staging deployment requires the secret file: $ENV_SECRET_FILE"
+  fi
+
+  # The file is parsed, never sourced: the values may contain dollars, quotes
+  # or backslashes, and only a literal KEY=VALUE line is accepted.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    if [[ -z "$line" || "$line" == '#'* ]]; then
+      continue
+    fi
+    if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      continue
+    fi
+    key=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[2]}
+    case "$key" in
+      MYSQL_PASSWORD|JWT_SECRET|IMG_SERVER) ;;
+      *) continue ;;
+    esac
+    if [[ ${#value} -ge 2 && "$value" == \"*\" ]]; then
+      value=${value:1:${#value}-2}
+    elif [[ ${#value} -ge 2 && "$value" == \'*\' ]]; then
+      value=${value:1:${#value}-2}
+    fi
+    printf -v "$key" '%s' "$value"
+  done < "$ENV_SECRET_FILE"
+
+  for key in "${SECRET_KEYS[@]}"; do
+    if [[ -z "${!key:-}" ]]; then
+      die "$ENV_SECRET_FILE does not define $key"
     fi
   done
 }
@@ -95,6 +150,34 @@ render_env() {
         ;;
     esac
   done < "$template" > "$output"
+}
+
+assert_no_sample_values() {
+  local rendered=$1
+  local actual
+  local key
+  local pair
+  local sample
+
+  # Compare the rendered values, not the template lines: a secret source that
+  # supplies a sample value renders as a quoted assignment and would pass a
+  # template-line check.
+  for pair in 'DB_PASSWORD=sample-db-password' 'JWT_SECRET=sample-jwt-secret' 'IMG_SERVER=sample-img-server'; do
+    key=${pair%%=*}
+    sample=${pair#*=}
+    actual=$(awk -v name="$key" '
+      index($0, name "=") == 1 { sub(/^[^=]*=/, ""); print; exit }
+    ' "$rendered")
+    actual=${actual%$'\r'}
+    if [[ ${#actual} -ge 2 && "$actual" == \"*\" ]]; then
+      actual=${actual:1:${#actual}-2}
+    elif [[ ${#actual} -ge 2 && "$actual" == \'*\' ]]; then
+      actual=${actual:1:${#actual}-2}
+    fi
+    if [[ "$actual" == "$sample" ]]; then
+      die "$key still contains a sample secret placeholder"
+    fi
+  done
 }
 
 assert_clean_checkout() {
@@ -193,6 +276,9 @@ record_deployment_environment() {
   printf '%s\n' "$ENV_NAME" > "$DEPLOYMENT_MARKER"
 }
 
+if [[ "$ENV_NAME" == staging ]]; then
+  load_staging_secrets
+fi
 require_remote_env
 
 if [[ ! -d "$REMOTE_PROJECT_DIR/.git" ]]; then
@@ -221,9 +307,7 @@ ENV_TEMPLATE=".env.$ENV_NAME"
 RENDERED_ENV="$TMP_DIR/rendered.env"
 render_env "$ENV_TEMPLATE" "$RENDERED_ENV"
 chmod 600 "$RENDERED_ENV"
-if grep -Eq '^(DB_PASSWORD=sample-db-password|JWT_SECRET="sample-jwt-secret"|IMG_SERVER=sample-img-server)$' "$RENDERED_ENV"; then
-  die 'rendered .env still contains a sample secret placeholder'
-fi
+assert_no_sample_values "$RENDERED_ENV"
 guard_existing_env_keys "$RENDERED_ENV"
 install -m 0600 "$RENDERED_ENV" .env
 
@@ -237,11 +321,17 @@ CONTAINER_ID=$(docker compose ps -q file-server)
 verify_container_env_keys "$CONTAINER_ID"
 assert_clean_checkout
 
-if [[ "$ENV_NAME" == production ]]; then
-  VHOST_SOURCE="$REMOTE_PROJECT_DIR/deploy/nginx/happynotes-img-uploader.conf"
-  VHOST_TARGET='/etc/nginx/conf.d/happynotes-img-uploader.shukebeta.com.conf'
-  "$REMOTE_PROJECT_DIR/scripts/install-nginx-vhost.sh" "$VHOST_SOURCE" "$VHOST_TARGET"
-fi
+case "$ENV_NAME" in
+  production)
+    VHOST_SOURCE="$REMOTE_PROJECT_DIR/deploy/nginx/happynotes-img-uploader.conf"
+    VHOST_TARGET='/etc/nginx/conf.d/happynotes-img-uploader.shukebeta.com.conf'
+    ;;
+  staging)
+    VHOST_SOURCE="$REMOTE_PROJECT_DIR/deploy/nginx/staging-happynotes-img-uploader.conf"
+    VHOST_TARGET='/etc/nginx/conf.d/staging-happynotes-img-uploader.dev.shukebeta.com.conf'
+    ;;
+esac
+"$REMOTE_PROJECT_DIR/scripts/install-nginx-vhost.sh" "$VHOST_SOURCE" "$VHOST_TARGET"
 
 record_deployment_environment
 assert_clean_checkout

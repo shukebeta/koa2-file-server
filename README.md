@@ -165,13 +165,39 @@ Production has one deployment path. From xps, run:
 
     ./deploy-koa2-file-server sydney2 production
 
-sydney2 hosts production only; staging deployments need a different host.
+sydney2 hosts both environments in separate checkouts: production in `~/koa2-file-server`, staging in `~/koa2-file-server-staging`. The `.deployment-environment` marker in each checkout keeps a checkout to one environment, so a checkout that runs production is never redeployed as staging and the other way round.
 
 The script uses the `MYSQL_PASSWORD`, `JWT_SECRET`, and `IMG_SERVER` values from sydney2's login environment. It updates the fast-forward-only checkout, renders the ignored `.env`, preserves the host-backed `/home/ubuntu/data/files` storage through `FILE_STORAGE_PATH`, checks environment key names before and after the restart, installs the tracked nginx vhost, and runs the browser-view upload probe. Secret values are never stored in this repository or printed by the deploy script.
 
 Before running it, the xps checkout must be clean and synchronized with a freshly fetched `origin/master`; the wrapper refuses to upload a script from a dirty or stale checkout. Compose-compatible host values containing ordinary backslashes are preserved; a value ending in a backslash or containing a backslash immediately before a single quote is rejected before `.env` is replaced.
 
 Do not hand-edit the production checkout's `docker-compose.yml`, `.env`, or nginx vhost. A failed nginx syntax check restores the previous vhost and leaves the deploy unsuccessful.
+
+## Staging deployment
+
+Staging runs on the same host as production, on its own port, container name and storage directory, so the two environments never share a container, a port or a file. From xps, run:
+
+    ./deploy-koa2-file-server sydney2 staging
+
+A staging deployment reads its secrets from `~/.koa2-deploy/staging.env` on the host instead of the login environment, because the login environment carries the production values. The file holds one literal `KEY=VALUE` line per secret and is parsed, never sourced:
+
+    MYSQL_PASSWORD=<staging database password>
+    JWT_SECRET=<staging HappyNotes API signing key>
+    IMG_SERVER=https://staging-happynotes-img.dev.shukebeta.com
+
+The staging deployment unsets the login environment's values first, so a key the file omits fails the deployment instead of silently falling back to a production value, and it rejects a secret that still holds a sample placeholder such as `sample-img-server`. It renders `~/koa2-file-server-staging/.env` from [`.env.staging`](.env.staging) (staging port `3002`, container `file-server-staging`, storage `/data/files`), starts the container, installs the tracked staging vhost and writes the `.deployment-environment` marker.
+
+The staging vhost for `staging-happynotes-img-uploader.dev.shukebeta.com` is tracked at [`deploy/nginx/staging-happynotes-img-uploader.conf`](deploy/nginx/staging-happynotes-img-uploader.conf) and is installed over `/etc/nginx/conf.d/staging-happynotes-img-uploader.dev.shukebeta.com.conf`. The staging image server is a separate service: publish it on `3334`/`4445` over `/data/files` with a local compose override in `~/responsive-image-server-staging`, because compose appends `ports` lists when it merges override files:
+
+    services:
+      nginx:
+        ports: !override
+          - "3334:80"
+          - "4445:4444"
+
+Check `docker compose config` shows only `3334` and `4445` before starting it, and point the staging image vhost `/etc/nginx/conf.d/staging-happynotes-img.dev.shukebeta.com.conf` at `127.0.0.1:3334`; the production image vhost keeps `3333`.
+
+If a first staging deployment fails after the container was started, the marker was not written yet, so a retry is refused as "assumed production". Run `docker compose down` in `~/koa2-file-server-staging` and deploy again.
 
 ## Production nginx vhost
 
