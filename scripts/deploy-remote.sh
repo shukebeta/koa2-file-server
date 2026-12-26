@@ -42,13 +42,9 @@ die() {
 
 require_remote_env() {
   local variable
-  local source_description='the remote login environment'
-  if [[ "$ENV_NAME" == staging ]]; then
-    source_description="the secret file $ENV_SECRET_FILE"
-  fi
   for variable in "${SECRET_KEYS[@]}"; do
     if [[ -z "${!variable:-}" ]]; then
-      die "$variable must be set in $source_description"
+      die "$variable must be set in the remote login environment"
     fi
   done
 }

@@ -154,15 +154,16 @@ project_dir_for() {
   fi
 }
 
-run_remote() {
-  local case_dir=$1
-  local environment=${2:-staging}
-  local preexisting_container=${3:-0}
+run_remote_script() {
+  local remote_source=$1
+  local case_dir=$2
+  local environment=${3:-staging}
+  local preexisting_container=${4:-0}
   local remote_script="$case_dir/deploy-remote.sh"
   local expected_sha=${EXPECTED_SHA_OVERRIDE:-$(git -C "$(project_dir_for "$case_dir")" rev-parse HEAD)}
   local env_args
 
-  cp "$REMOTE_SOURCE" "$remote_script"
+  cp "$remote_source" "$remote_script"
   env_args=(
     "HOME=$case_dir/home"
     "REPO_URL=$BARE_REPO"
@@ -182,6 +183,13 @@ run_remote() {
   fi
 
   env "${env_args[@]}" bash "$remote_script" "$environment" "$expected_sha"
+}
+
+run_remote() {
+  local case_dir=$1
+  local environment=${2:-staging}
+  local preexisting_container=${3:-0}
+  run_remote_script "$REMOTE_SOURCE" "$case_dir" "$environment" "$preexisting_container"
 }
 
 expect_failure() {
@@ -365,7 +373,7 @@ assert_no_restart "$missing_secret_case"
 
 # A partial staging secret file must not fall back to the login environment.
 partial_secret_case=$(clone_case partial-secret-file)
-write_staging_secret_file "$partial_secret_case" "$MYSQL_PASSWORD_VALUE" "$JWT_SECRET_VALUE" ''
+sed -i '/^IMG_SERVER=/d' "$partial_secret_case/home/.koa2-deploy/staging.env"
 if partial_secret_output=$(run_remote "$partial_secret_case" 2>&1); then
   printf 'expected a partial staging secret file to fail the deployment\n' >&2
   exit 1
@@ -377,6 +385,19 @@ if grep -Fq "$LOGIN_IMG_SERVER" <<<"$partial_secret_output"; then
 fi
 assert_no_restart "$partial_secret_case"
 [[ ! -e "$partial_secret_case/home/koa2-file-server/.env" ]]
+
+# The unset of the login environment is what keeps an omitted key from
+# inheriting the production value, so a mutant without it must not produce the
+# same failure.
+mutant_case=$(clone_case partial-secret-file-mutant)
+sed -i '/^IMG_SERVER=/d' "$mutant_case/home/.koa2-deploy/staging.env"
+mutant_script="$mutant_case/deploy-remote-mutant.sh"
+sed '/^[[:space:]]*unset MYSQL_PASSWORD JWT_SECRET IMG_SERVER$/d' "$REMOTE_SOURCE" > "$mutant_script"
+mutant_output=$(run_remote_script "$mutant_script" "$mutant_case" 2>&1 || true)
+if grep -Fq 'does not define IMG_SERVER' <<<"$mutant_output"; then
+  printf 'the partial-secret failure does not depend on unsetting the login environment\n' >&2
+  exit 1
+fi
 
 # A secret file that supplies a sample value is rejected.
 sample_secret_case=$(clone_case sample-secret-file)
