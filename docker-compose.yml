@@ -2,7 +2,7 @@ services:
   file-server:
     build: .
     restart: always
-    container_name: file-server
+    container_name: ${CONTAINER_NAME:-file-server}
     network_mode: host
     env_file:
       - path: .env
